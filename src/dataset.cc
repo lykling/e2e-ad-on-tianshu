@@ -1,0 +1,161 @@
+// Copyright 2026 Pride Leong.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "dataset.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"
+
+namespace e2e {
+
+namespace {
+
+std::string trim(const std::string& s) {
+  const auto begin = s.find_first_not_of(" \t\r\n");
+  if (begin == std::string::npos) {
+    return {};
+  }
+  const auto end = s.find_last_not_of(" \t\r\n");
+  return s.substr(begin, end - begin + 1);
+}
+
+std::vector<std::string> split_csv(const std::string& line) {
+  std::vector<std::string> out;
+  std::stringstream ss(line);
+  std::string cell;
+  while (std::getline(ss, cell, ',')) {
+    out.push_back(trim(cell));
+  }
+  return out;
+}
+
+// First matching column index among aliases, or -1.
+int column_of(const std::vector<std::string>& header,
+              const std::vector<std::string>& aliases) {
+  for (const auto& alias : aliases) {
+    for (std::size_t i = 0; i < header.size(); ++i) {
+      if (header[i] == alias) {
+        return static_cast<int>(i);
+      }
+    }
+  }
+  return -1;
+}
+
+bool file_readable(const std::string& path) {
+  std::ifstream f(path, std::ios::binary);
+  return static_cast<bool>(f);
+}
+
+}  // namespace
+
+bool Dataset::load(const std::string& dir) {
+  rows_.clear();
+  const std::string csv_path = dir + "/steering.csv";
+  std::ifstream csv(csv_path);
+  if (!csv) {
+    static_cast<void>(std::fprintf(stderr, "dataset: cannot open '%s'\n", csv_path.c_str()));
+    return false;
+  }
+
+  std::string line;
+  if (!std::getline(csv, line)) {
+    static_cast<void>(std::fprintf(stderr, "dataset: '%s' is empty\n", csv_path.c_str()));
+    return false;
+  }
+  const std::vector<std::string> header = split_csv(trim(line));
+  const int ic_steer = column_of(header, {"steering_angle", "angle", "steering"});
+  const int ic_frame = column_of(header, {"frame", "filename", "image"});
+  const int ic_time = column_of(header, {"timestamp", "time"});
+  if (ic_steer < 0 || ic_frame < 0) {
+    static_cast<void>(std::fprintf(stderr,
+                                   "dataset: header lacks steering/frame columns "
+                                   "(saw %zu columns)\n",
+                                   header.size()));
+    return false;
+  }
+
+  std::size_t skipped = 0;
+  std::size_t index = 0;
+  while (std::getline(csv, line)) {
+    const std::vector<std::string> cells = split_csv(line);
+    if (cells.size() <= static_cast<std::size_t>(std::max(ic_steer, ic_frame))) {
+      ++skipped;
+      continue;
+    }
+    DatasetRecord rec;
+    rec.steer_ref = std::stof(cells[static_cast<std::size_t>(ic_steer)]);
+    rec.image_path = dir + "/center/" + cells[static_cast<std::size_t>(ic_frame)];
+    if (!file_readable(rec.image_path)) {
+      rec.image_path = dir + "/" + cells[static_cast<std::size_t>(ic_frame)];
+    }
+    if (!file_readable(rec.image_path)) {
+      ++skipped;
+      continue;
+    }
+    if (ic_time >= 0 && cells.size() > static_cast<std::size_t>(ic_time)) {
+      rec.timestamp = std::stod(cells[static_cast<std::size_t>(ic_time)]);
+    } else {
+      rec.timestamp = static_cast<double>(index);
+    }
+    rows_.push_back(std::move(rec));
+    ++index;
+  }
+  if (rows_.empty()) {
+    static_cast<void>(std::fprintf(stderr, "dataset: no usable rows (%zu skipped)\n", skipped));
+    return false;
+  }
+  if (skipped > 0) {
+    static_cast<void>(std::fprintf(stderr, "dataset: skipped %zu unusable rows\n", skipped));
+  }
+  static_cast<void>(std::printf("dataset: %zu frames from %s\n", rows_.size(), csv_path.c_str()));
+  return true;
+}
+
+bool Dataset::frame(std::size_t i, DriveFrame* out) const {
+  int w = 0;
+  int h = 0;
+  int n = 0;
+  // Leak-free decode into a temporary buffer, then nearest-neighbor
+  // resize into the fixed-size message.
+  stbi_uc* data = stbi_load(rows_[i].image_path.c_str(), &w, &h, &n, 3);
+  if (data == nullptr) {
+    static_cast<void>(std::fprintf(stderr, "dataset: cannot decode '%s' (%s)\n",
+                                   rows_[i].image_path.c_str(), stbi_failure_reason()));
+    return false;
+  }
+  out->t = i;
+  for (int y = 0; y < kInH; ++y) {
+    const int sy = std::min(h - 1, (y * h) / kInH);
+    for (int x = 0; x < kInW; ++x) {
+      const int sx = std::min(w - 1, (x * w) / kInW);
+      const std::size_t src = (static_cast<std::size_t>(sy) * w + sx) * 3;
+      const std::size_t dst = (static_cast<std::size_t>(y) * kInW + x) * 3;
+      out->px[dst] = data[src];
+      out->px[dst + 1] = data[src + 1];
+      out->px[dst + 2] = data[src + 2];
+    }
+  }
+  stbi_image_free(data);
+  return true;
+}
+
+}  // namespace e2e

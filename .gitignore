@@ -1,0 +1,7 @@
+build/
+.cache/
+compile_commands.json
+weights/*.bin
+data/*
+!data/README.md
+__pycache__/
