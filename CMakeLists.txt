@@ -39,3 +39,7 @@ add_subdirectory("${TIANSHU_SOURCE_DIR}" _deps/tianshu-build EXCLUDE_FROM_ALL)
 add_executable(pilotnet_drive src/flow_app.cc src/pilotnet.cc src/dataset.cc)
 target_include_directories(pilotnet_drive PRIVATE src third_party/stb)
 target_link_libraries(pilotnet_drive PRIVATE tianshu)
+
+add_executable(fwd_check src/fwd_check.cc src/pilotnet.cc)
+target_include_directories(fwd_check PRIVATE src)
+target_link_libraries(fwd_check PRIVATE tianshu)

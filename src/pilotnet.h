@@ -58,6 +58,15 @@ class PilotNet {
   // Runs the forward pass and returns the predicted steering [rad].
   [[nodiscard]] float forward(const DriveTensor& in) const;
 
+  // Debug aid: writes each stage's post-activation output to <dir>/
+  // cpp_conv{i}.f32 / cpp_fc{i}.f32 for layer-by-layer diffing against
+  // the trainer's dumps.
+  void dump_stages(const DriveTensor& in, const std::string& dir) const;
+
+  // Debug aid: writes the loaded weight blob and the input tensor as the
+  // binary sees them (cpp_weights.f32 / cpp_input.f32).
+  void dump_raw(const std::string& dir) const;
+
  private:
   std::vector<float> w_;
   bool ready_{false};

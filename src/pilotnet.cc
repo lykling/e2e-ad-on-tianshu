@@ -17,9 +17,99 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <functional>
 #include <utility>
 
 namespace e2e {
+
+namespace {
+
+using StageSink = std::function<void(const char*, const std::vector<float>&)>;
+
+float elu(float v) { return v > 0.0F ? v : std::expm1(v); }
+
+float forward_staged(const DriveTensor& in, const std::vector<float>& w, const StageSink& sink) {
+  std::vector<float> cur(in.x.begin(), in.x.end());
+  int ch = kInC;
+  int h = kInH;
+  int wdim = kInW;
+  std::size_t off = 0;
+  std::vector<float> next;
+
+  int ci = 0;
+  for (const ConvSpec& cs : kConvSpec) {
+    const int oh = (h - cs.k) / cs.stride + 1;
+    const int ow = (wdim - cs.k) / cs.stride + 1;
+    const std::size_t ww = static_cast<std::size_t>(cs.out_c) * static_cast<std::size_t>(cs.in_c) *
+                           static_cast<std::size_t>(cs.k) * static_cast<std::size_t>(cs.k);
+    next.assign(static_cast<std::size_t>(cs.out_c) * static_cast<std::size_t>(oh) * ow, 0.0F);
+    for (int oc = 0; oc < cs.out_c; ++oc) {
+      const std::size_t bias_idx = off + ww + static_cast<std::size_t>(oc);
+      const std::size_t oc_base = static_cast<std::size_t>(oc) * static_cast<std::size_t>(cs.in_c) *
+                                  cs.k * cs.k;
+      for (int oy = 0; oy < oh; ++oy) {
+        for (int ox = 0; ox < ow; ++ox) {
+          float acc = w[bias_idx];
+          for (int ic = 0; ic < cs.in_c; ++ic) {
+            const std::size_t ic_base =
+                oc_base + static_cast<std::size_t>(ic) * cs.k * cs.k;
+            const std::size_t in_plane =
+                static_cast<std::size_t>(ic) * static_cast<std::size_t>(h) * wdim;
+            for (int ky = 0; ky < cs.k; ++ky) {
+              const std::size_t row_base =
+                  in_plane + static_cast<std::size_t>(oy * cs.stride + ky) * wdim;
+              const std::size_t krow = ic_base + static_cast<std::size_t>(ky) * cs.k;
+              for (int kx = 0; kx < cs.k; ++kx) {
+                acc += w[off + krow + static_cast<std::size_t>(kx)] *
+                       cur[row_base + static_cast<std::size_t>(ox * cs.stride + kx)];
+              }
+            }
+          }
+          next[(static_cast<std::size_t>(oc) * oh + oy) * ow + ox] = elu(acc);
+        }
+      }
+    }
+    cur = std::move(next);
+    ch = cs.out_c;
+    h = oh;
+    wdim = ow;
+    off += ww + static_cast<std::size_t>(cs.out_c);
+    if (sink) {
+      char name[16];
+      static_cast<void>(std::snprintf(name, sizeof(name), "conv%d", ++ci));
+      sink(name, cur);
+    }
+  }
+
+  int prev = kFlat;
+  constexpr std::size_t kFcCount = sizeof(kFcSpec) / sizeof(kFcSpec[0]);
+  for (std::size_t li = 0; li < kFcCount; ++li) {
+    const int out = kFcSpec[li];
+    const std::size_t ww = static_cast<std::size_t>(prev) * static_cast<std::size_t>(out);
+    // A separate output buffer: writing into cur[0..out) in place would
+    // corrupt the still-being-read flatten vector (prev >> out).
+    std::vector<float> stage(static_cast<std::size_t>(out));
+    for (int o = 0; o < out; ++o) {
+      float acc = w[off + ww + static_cast<std::size_t>(o)];
+      for (int i = 0; i < prev; ++i) {
+        acc += w[off + static_cast<std::size_t>(o) * prev + static_cast<std::size_t>(i)] *
+               cur[static_cast<std::size_t>(i)];
+      }
+      stage[static_cast<std::size_t>(o)] = (li + 1 == kFcCount) ? acc : elu(acc);
+    }
+    cur = std::move(stage);
+    off += ww + static_cast<std::size_t>(out);
+    prev = out;
+    if (sink) {
+      char name[16];
+      static_cast<void>(std::snprintf(name, sizeof(name), "fc%d", static_cast<int>(li + 1)));
+      sink(name, cur);
+    }
+  }
+  return cur[0];
+}
+
+}  // namespace
 
 std::size_t PilotNet::param_count() {
   std::size_t total = 0;
@@ -64,77 +154,27 @@ void PilotNet::load_zero() {
   ready_ = true;
 }
 
-namespace {
-
-float elu(float v) { return v > 0.0F ? v : std::expm1(v); }
-
-}  // namespace
-
 float PilotNet::forward(const DriveTensor& in) const {
-  std::vector<float> cur(in.x.begin(), in.x.end());
-  int ch = kInC;
-  int h = kInH;
-  int w = kInW;
-  std::size_t off = 0;
-  std::vector<float> next;
+  return forward_staged(in, w_, nullptr);
+}
 
-  for (const ConvSpec& cs : kConvSpec) {
-    const int oh = (h - cs.k) / cs.stride + 1;
-    const int ow = (w - cs.k) / cs.stride + 1;
-    const std::size_t ww = static_cast<std::size_t>(cs.out_c) * static_cast<std::size_t>(cs.in_c) *
-                           static_cast<std::size_t>(cs.k) * static_cast<std::size_t>(cs.k);
-    next.assign(static_cast<std::size_t>(cs.out_c) * static_cast<std::size_t>(oh) * ow, 0.0F);
-    for (int oc = 0; oc < cs.out_c; ++oc) {
-      const std::size_t bias_idx = off + ww + static_cast<std::size_t>(oc);
-      const std::size_t oc_base = static_cast<std::size_t>(oc) * static_cast<std::size_t>(cs.in_c) *
-                                  cs.k * cs.k;
-      for (int oy = 0; oy < oh; ++oy) {
-        for (int ox = 0; ox < ow; ++ox) {
-          float acc = w_[bias_idx];
-          for (int ic = 0; ic < cs.in_c; ++ic) {
-            const std::size_t ic_base =
-                oc_base + static_cast<std::size_t>(ic) * cs.k * cs.k;
-            const std::size_t in_plane =
-                static_cast<std::size_t>(ic) * static_cast<std::size_t>(h) * w;
-            for (int ky = 0; ky < cs.k; ++ky) {
-              const std::size_t row_base =
-                  in_plane + static_cast<std::size_t>(oy * cs.stride + ky) * w;
-              const std::size_t krow = ic_base + static_cast<std::size_t>(ky) * cs.k;
-              for (int kx = 0; kx < cs.k; ++kx) {
-                acc += w_[krow + static_cast<std::size_t>(kx)] *
-                       cur[row_base + static_cast<std::size_t>(ox * cs.stride + kx)];
-              }
-            }
-          }
-          next[(static_cast<std::size_t>(oc) * oh + oy) * ow + ox] = elu(acc);
-        }
-      }
+void PilotNet::dump_stages(const DriveTensor& in, const std::string& dir) const {
+  const std::string prefix = dir + "/cpp_";
+  forward_staged(in, w_, [&prefix](const char* stage, const std::vector<float>& data) {
+    FILE* f = std::fopen((prefix + stage + ".f32").c_str(), "wb");
+    if (f != nullptr) {
+      static_cast<void>(std::fwrite(data.data(), sizeof(float), data.size(), f));
+      static_cast<void>(std::fclose(f));
     }
-    cur = std::move(next);
-    ch = cs.out_c;
-    h = oh;
-    w = ow;
-    off += ww + static_cast<std::size_t>(cs.out_c);
-  }
+  });
+}
 
-  int prev = kFlat;
-  for (std::size_t li = 0; li < sizeof(kFcSpec) / sizeof(kFcSpec[0]); ++li) {
-    const int out = kFcSpec[li];
-    const std::size_t ww = static_cast<std::size_t>(prev) * static_cast<std::size_t>(out);
-    for (int o = 0; o < out; ++o) {
-      float acc = w_[off + ww + static_cast<std::size_t>(o)];
-      for (int i = 0; i < prev; ++i) {
-        acc += w_[off + static_cast<std::size_t>(o) * prev + static_cast<std::size_t>(i)] *
-               cur[static_cast<std::size_t>(i)];
-      }
-      cur[static_cast<std::size_t>(o)] = (li + 1 == sizeof(kFcSpec) / sizeof(kFcSpec[0]))
-                                             ? acc  // linear steering output
-                                             : elu(acc);
-    }
-    off += ww + static_cast<std::size_t>(out);
-    prev = out;
+void PilotNet::dump_raw(const std::string& dir) const {
+  FILE* f = std::fopen((dir + "/cpp_weights.f32").c_str(), "wb");
+  if (f != nullptr) {
+    static_cast<void>(std::fwrite(w_.data(), sizeof(float), w_.size(), f));
+    static_cast<void>(std::fclose(f));
   }
-  return cur[0];
 }
 
 }  // namespace e2e
