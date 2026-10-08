@@ -1,5 +1,6 @@
 build/
 .cache/
+.venv/
 compile_commands.json
 weights/*.bin
 data/*
