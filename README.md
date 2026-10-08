@@ -24,9 +24,11 @@ camera 回放 source ──map──> 预处理（BT.601 RGB→YUV、归一化�
 | # | 内容 | 状态 |
 |---|---|---|
 | M0 | 仓库骨架 + tianshu 子项目集成 + PilotNet C++ 前向 + 合成帧冒烟 | ✅ |
-| M1 | Udacity CH2 数据回放推理（逐帧 steering + 血缘 + MAE） | 🟡 代码侧就绪：容错 CSV 解析 + 解码 + 缩放 + MAE 路径已用本地 fixture 验证（`tools/make_fixture.py`）；**真实数据落盘仍被磁盘阻塞**（见 `data/README.md`） |
-| M2 | PilotNet 训练（RTX 5060）+ 开环 steering MAE 评估 | ⏳ 依赖 M1 数据 |
+| M1 | 真实数据回放推理（Ch2_002 HMB bags → 中心帧 + 转向配对 → flow 内逐帧 steering/MAE/血缘） | ✅ 33,808 帧提取（与社区规范数一致），flow 回放 PASS |
+| M2 | PilotNet 训练 + 开环评估 | ✅ 训练 HMB_1/2/4/6（29,573 帧）→ 留出段 HMB_5：**corr 0.70 / MAE 0.185**（均值基线 0.37）；C++ flow 内 MAE 0.107（前 521 帧）；torch↔C++ 前向逐点一致（fwd_check 6 位小数） |
 | M3 | CARLA 闭环（Phase B）：仿真引擎传感器桥 + 同一 flow 闭环行驶 | ⏳ |
+
+数据事实：官方 `Ch2_001/final_example.csv` 是**模板假角度**（官方 README 有警告；实证：以其为标签自分割训练 corr≈0 且预测塌缩为常数）——仅作视觉素材，不作评估集；真实评估用 HMB 留出段。
 
 ## 构建与运行
 
@@ -36,15 +38,23 @@ camera 回放 source ──map──> 预处理（BT.601 RGB→YUV、归一化�
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-python3 tools/gen_weights.py            # 随机权重（管路测试）；M2 后换训练产物
-./build/pilotnet_drive                  # 合成帧冒烟（M0）
-python3 tools/make_fixture.py data/fixture
-E2E_DATA_DIR=data/fixture ./build/pilotnet_drive   # 数据集回放模式（M1，含 MAE 输出）
+# 一次性：数据获取与提取（见 data/README.md）
+sh scripts/download_data.sh --name Ch2_002 --url <archive.org 直链> --dest data/raw
+.venv/bin/python tools/extract_bags.py data/raw/Ch2_002      # 33,808 帧
+# 训练（留出 HMB_5 作验证）
+.venv/bin/python tools/train_pilotnet.py \
+  --data data/raw/Ch2_002_segments/HMB_1,data/raw/Ch2_002_segments/HMB_2,data/raw/Ch2_002_segments/HMB_4,data/raw/Ch2_002_segments/HMB_6 \
+  --val-data data/raw/Ch2_002_segments/HMB_5 --epochs 20
+# TIANSHU flow 内全量回放评估（逐帧血缘 + SLA + MAE）
+E2E_DATA_DIR=data/raw/Ch2_002_segments/HMB_5 E2E_REPLAY_INTERVAL_MS=1 ./build/pilotnet_drive
+# torch↔C++ 前向契约探针（同张量逐点比对）
+./build/fwd_check weights/pilotnet.bin <tensor.f32>
 ```
 
 环境变量：`E2E_WEIGHTS`（权重路径，默认 `weights/pilotnet.bin`）、
-`E2E_DATA_DIR`（回放模式：指向含 `steering.csv` + `center/` 帧的目录；
-列名容错解析，帧图支持 jpg/png/ppm，解码后最近邻缩放到网络输入尺寸）。
+`E2E_DATA_DIR`（回放模式：含元数据 csv + `center/` 帧的目录；列名容错解析，
+帧图支持 jpg/png/ppm，解码后裁剪[140,440)行再最近邻缩放到网络输入——常量与训练器镜像）、
+`E2E_REPLAY_INTERVAL_MS`（回放步进，默认 100；设 1 为离线快扫）。
 
 ## 权重文件布局
 

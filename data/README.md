@@ -1,7 +1,22 @@
-# Dataset landing (Phase A milestone 1) — BLOCKED
+# Dataset landing (Phase A milestone 1) — ✅
 
-**状态：被磁盘阻塞。** 根分区当前 100% 占用（仅剩 ~14G）；已批准的方案是清理到
-≥50G 后再落数据（见与维护者的方案讨论）。本目录在解锁前只保留本文档。
+数据已落盘（磁盘清理后）：
+
+- **Ch2_002**（训练语料）：archive.org 直链镜像官方种子（MD5 `f3178f88d9b970ed19be01d700b52a9f` 校验一致），
+  5 个 HMB bag 解于 `data/raw/Ch2_002/`，经 `tools/extract_bags.py` 提取为
+  `data/raw/Ch2_002_segments/<HMB_x>/{steering.csv, center/}`，共 **33,808 帧**（与社区规范样本数一致）。
+- **Ch2_001**（⚠️ 假标签）：`final_example.csv` 是官方 README 明示的**模板假角度**；
+  实证：以其为标签做自分割训练，val corr≈0 且预测塌缩为常数（模型对噪声标签的最优解）。
+  只作视觉/演示素材，**永不作为评估集**。
+- 官方评估协议（本项目采用）：HMB 段留出——训练 HMB_1/2/4/6，验证 HMB_5。
+
+## 获取命令（复现）
+
+```sh
+sh scripts/download_data.sh --name Ch2_002 \
+  --url "https://archive.org/download/academictorrents_72dfc74e541cb2c53c027d233007808bc42bf103/Ch2_002.tar.gz"
+.venv/bin/python tools/extract_bags.py data/raw/Ch2_002
+```
 
 ## 计划数据
 

@@ -1,0 +1,7 @@
+# Trainer environment (uv venv .venv). PyTorch must come from the cu128
+# index for Blackwell GPUs (RTX 5060, sm_120):
+#   uv pip install --python .venv/bin/python torch \
+#       --index-url https://download.pytorch.org/whl/cu128
+numpy
+pillow
+rosbags

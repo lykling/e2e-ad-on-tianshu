@@ -16,9 +16,11 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -27,6 +29,13 @@
 namespace e2e {
 
 namespace {
+
+// Mirrored with tools/train_pilotnet.py: Udacity CH2 frames are 640x480;
+// crop rows [kCropTop, height - kCropBottom) to drop the sky/terrain band
+// and the bottom shadow band before the nearest resize. Frames shorter
+// than the band pass through uncropped (e.g. the synthetic fixture).
+constexpr int kCropTop = 140;
+constexpr int kCropBottom = 40;
 
 std::string trim(const std::string& s) {
   const auto begin = s.find_first_not_of(" \t\r\n");
@@ -65,14 +74,51 @@ bool file_readable(const std::string& path) {
   return static_cast<bool>(f);
 }
 
+// Resolves a csv frame cell to a readable image: some releases name the
+// column frame_id with bare timestamps (Ch2_001: center/<ts>.jpg), others
+// filename with a relative path. Try the center/ convention and the
+// segment root, each with the raw name and common extensions.
+std::string resolve_frame(const std::string& dir, const std::string& frame) {
+  const std::string prefixes[2] = {dir + "/center/", dir + "/"};
+  const char* suffixes[3] = {"", ".jpg", ".png"};
+  for (const std::string& prefix : prefixes) {
+    for (const char* suffix : suffixes) {
+      const std::string candidate = prefix + frame + suffix;
+      if (file_readable(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return {};
+}
+
 }  // namespace
 
 bool Dataset::load(const std::string& dir) {
   rows_.clear();
-  const std::string csv_path = dir + "/steering.csv";
+  // Different releases name the metadata differently: processed segments
+  // ship steering.csv, the official Ch2 releases ship final_example.csv /
+  // interpolated.csv. Prefer the conventional names, then any csv.
+  std::string csv_path;
+  for (const char* candidate : {"steering.csv", "interpolated.csv", "final_example.csv"}) {
+    const std::string path = dir + "/" + candidate;
+    if (file_readable(path)) {
+      csv_path = path;
+      break;
+    }
+  }
+  if (csv_path.empty()) {
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+      if (entry.is_regular_file() && entry.path().extension() == ".csv") {
+        csv_path = entry.path().string();
+        break;
+      }
+    }
+  }
   std::ifstream csv(csv_path);
-  if (!csv) {
-    static_cast<void>(std::fprintf(stderr, "dataset: cannot open '%s'\n", csv_path.c_str()));
+  if (csv_path.empty() || !csv) {
+    static_cast<void>(std::fprintf(stderr, "dataset: no metadata csv under '%s'\n", dir.c_str()));
     return false;
   }
 
@@ -83,7 +129,7 @@ bool Dataset::load(const std::string& dir) {
   }
   const std::vector<std::string> header = split_csv(trim(line));
   const int ic_steer = column_of(header, {"steering_angle", "angle", "steering"});
-  const int ic_frame = column_of(header, {"frame", "filename", "image"});
+  const int ic_frame = column_of(header, {"frame", "filename", "image", "frame_id"});
   const int ic_time = column_of(header, {"timestamp", "time"});
   if (ic_steer < 0 || ic_frame < 0) {
     static_cast<void>(std::fprintf(stderr,
@@ -103,11 +149,8 @@ bool Dataset::load(const std::string& dir) {
     }
     DatasetRecord rec;
     rec.steer_ref = std::stof(cells[static_cast<std::size_t>(ic_steer)]);
-    rec.image_path = dir + "/center/" + cells[static_cast<std::size_t>(ic_frame)];
-    if (!file_readable(rec.image_path)) {
-      rec.image_path = dir + "/" + cells[static_cast<std::size_t>(ic_frame)];
-    }
-    if (!file_readable(rec.image_path)) {
+    rec.image_path = resolve_frame(dir, cells[static_cast<std::size_t>(ic_frame)]);
+    if (rec.image_path.empty()) {
       ++skipped;
       continue;
     }
@@ -143,8 +186,10 @@ bool Dataset::frame(std::size_t i, DriveFrame* out) const {
     return false;
   }
   out->t = i;
+  const int crop_h = (h > kCropTop + kCropBottom + 100) ? (h - kCropTop - kCropBottom) : h;
+  const int crop_off = (h > kCropTop + kCropBottom + 100) ? kCropTop : 0;
   for (int y = 0; y < kInH; ++y) {
-    const int sy = std::min(h - 1, (y * h) / kInH);
+    const int sy = crop_off + std::min(crop_h - 1, (y * crop_h) / kInH);
     for (int x = 0; x < kInW; ++x) {
       const int sx = std::min(w - 1, (x * w) / kInW);
       const std::size_t src = (static_cast<std::size_t>(sy) * w + sx) * 3;

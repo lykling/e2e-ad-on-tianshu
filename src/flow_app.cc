@@ -73,6 +73,14 @@ int main() try {
   }
 
   EvalStats stats;
+  // Offline evaluation: shrink the replay interval to sweep the whole
+  // segment quickly (still one frame per flow message; SLA endpoints
+  // measure the real per-message cascade, not wall pacing).
+  int interval_ms = 100;
+  if (const char* env = std::getenv("E2E_REPLAY_INTERVAL_MS"); env != nullptr) {
+    interval_ms = std::max(1, std::atoi(env));
+  }
+  const int run_ms = replay ? static_cast<int>(dataset.size()) * interval_ms + 5000 : 3000;
   tianshu::dsl::FlowBuilder builder("pilotnet_drive");
 
   // Camera source, two modes: dataset replay (milestone 1) or the
@@ -80,7 +88,7 @@ int main() try {
   // loops the dataset for the fixed run window; a failed decode leaves
   // a zero frame and Dataset::frame prints the reason.
   auto camera = builder.source<DriveFrame>(
-      "camera", std::chrono::milliseconds(100), [&dataset, replay](std::uint64_t t) {
+      "camera", std::chrono::milliseconds(interval_ms), [&dataset, replay](std::uint64_t t) {
         DriveFrame f{};
         if (replay) {
           static_cast<void>(dataset.frame(t % dataset.size(), &f));
@@ -157,7 +165,7 @@ int main() try {
   static_cast<void>(std::printf("%s", flow.sla_report().format().c_str()));
 
   tianshu::dsl::FlowRuntime runtime;
-  runtime.run_for(flow, std::chrono::milliseconds(3000));
+  runtime.run_for(flow, std::chrono::milliseconds(run_ms));
 
   for (const auto& stat : runtime.sla_snapshot()) {
     static_cast<void>(std::printf(  // NOLINT(concurrency-mt-unsafe)
