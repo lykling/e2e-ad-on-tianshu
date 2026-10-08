@@ -41,7 +41,10 @@ if [ "$free_kb" -lt "$min_kb" ]; then
   exit 3
 fi
 
-archive="$dest/$name.download"
+# Keep the upstream basename (with its real extension) so the unpack
+# case below matches; strip any query string.
+base=$(basename "${url%%\?*}")
+archive="$dest/$base"
 echo "downloading $url"
 curl -fL --retry 3 -o "$archive" "$url"
 
@@ -52,9 +55,8 @@ fi
 out="$dest/$name"
 mkdir -p "$out"
 case "$archive" in
-  *.zip) unzip -q "$archive" -d "$out" ;;
-  *.tar.gz | *.tgz) tar -xzf "$archive" -C "$out" ;;
+  *.zip) unzip -q "$archive" -d "$out" && rm -f "$archive" ;;
+  *.tar.gz | *.tgz) tar -xzf "$archive" -C "$out" && rm -f "$archive" ;;
   *) echo "note: unknown archive type; left at $archive" ;;
 esac
-rm -f "$archive"
 echo "segment ready: $out (expect steering.csv + center/ inside; see data/README.md)"
