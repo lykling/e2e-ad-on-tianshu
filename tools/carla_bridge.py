@@ -82,6 +82,7 @@ def main() -> None:
     vehicle = None
     camera = None
     frames: "queue.Queue[carla.Image]" = queue.Queue()
+    spectator = world.get_spectator()
     ticks = sent = timeouts = 0
     steer = 0.0
     speeds = []
@@ -92,6 +93,14 @@ def main() -> None:
                 break
         if vehicle is None:
             sys.exit("bridge: no free spawn point")
+        # Park the spectator behind the spawn so the ego is visible from
+        # the first tick even before it moves.
+        tr0 = vehicle.get_transform()
+        fwd0 = tr0.get_forward_vector()
+        spectator.set_transform(carla.Transform(
+            carla.Location(x=tr0.location.x - fwd0.x * 8, y=tr0.location.y - fwd0.y * 8,
+                           z=tr0.location.z + 4),
+            carla.Rotation(pitch=-15.0, yaw=tr0.rotation.yaw)))
         cam_bp = bps.find("sensor.camera.rgb")
         cam_bp.set_attribute("image_size_x", "640")
         cam_bp.set_attribute("image_size_y", "480")
@@ -132,6 +141,14 @@ def main() -> None:
             vehicle.apply_control(carla.VehicleControl(throttle=args.throttle, steer=steer))
             v = vehicle.get_velocity()
             speeds.append(3.6 * (v.x**2 + v.y**2 + v.z**2) ** 0.5)
+            # Chase the ego with the spectator so a windowed server shows
+            # the loop without manual camera flying.
+            tr = vehicle.get_transform()
+            fwd = tr.get_forward_vector()
+            spectator.set_transform(carla.Transform(
+                carla.Location(x=tr.location.x - fwd.x * 8, y=tr.location.y - fwd.y * 8,
+                               z=tr.location.z + 4),
+                carla.Rotation(pitch=-15.0, yaw=tr.rotation.yaw)))
             if ticks % 30 == 0:
                 tr = vehicle.get_transform().location
                 print(f"bridge: tick={ticks} speed={speeds[-1]:5.1f} km/h "
