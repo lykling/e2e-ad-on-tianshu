@@ -30,6 +30,7 @@ domain gap); acceptance is loop integrity at ~10 Hz for the duration.
 """
 
 import argparse
+import os
 import queue
 import socket
 import struct
@@ -61,6 +62,10 @@ def main() -> None:
                     help="synchronous mode (deterministic acceptance runs); default is "
                          "asynchronous, where the world runs realtime-smooth in the "
                          "spectator window and the control loop paces on camera frames")
+    ap.add_argument("--record", default="",
+                    help="directory for saving the ego camera view as PNGs (encode "
+                         "afterwards with ffmpeg; the intended way to watch the loop "
+                         "on hosts whose on-screen 3D present path is slow)")
     args = ap.parse_args()
 
     client = carla.Client(args.host, args.port)
@@ -91,6 +96,10 @@ def main() -> None:
     ticks = sent = timeouts = 0
     steer = 0.0
     speeds = []
+    record_dir = args.record
+    if record_dir:
+        os.makedirs(record_dir, exist_ok=True)
+        print(f"bridge: recording camera view to {record_dir}")
     try:
         for sp in world.get_map().get_spawn_points():
             vehicle = world.try_spawn_actor(bps.find("vehicle.tesla.model3"), sp)
@@ -135,6 +144,8 @@ def main() -> None:
             arr = np.frombuffer(img.raw_data, dtype=np.uint8)
             arr = arr.reshape(img.height, img.width, 4)
             rgb = arr[:, :, :3][:, :, ::-1].tobytes()  # BGRA -> RGB
+            if record_dir:
+                img.save_to_disk(os.path.join(record_dir, f"{sent:06d}.png"))
             try:
                 conn.sendall(struct.pack("<I", len(rgb)) + rgb)
                 sent += 1
