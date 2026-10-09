@@ -35,6 +35,7 @@ import queue
 import socket
 import struct
 import sys
+import threading
 import time
 
 import carla
@@ -91,6 +92,7 @@ def main() -> None:
     bps = world.get_blueprint_library()
     vehicle = None
     camera = None
+    collision_sensor = None
     frames: "queue.Queue[carla.Image]" = queue.Queue()
     spectator = world.get_spectator()
     ticks = sent = timeouts = 0
@@ -125,6 +127,14 @@ def main() -> None:
             cam_bp, carla.Transform(carla.Location(x=1.6, z=1.7)), attach_to=vehicle)
         camera.listen(frames.put)
 
+        # Rule safety shell: the net is a pure pixels->steer mapping with
+        # no collision concept; on impact the shell takes over (full
+        # brake), records the stop, and ends the run cleanly.
+        collision_event = threading.Event()
+        collision_sensor = world.spawn_actor(bps.find("sensor.other.collision"),
+                                             carla.Transform(), attach_to=vehicle)
+        collision_sensor.listen(lambda _: collision_event.set())
+
         # Steering scale: the model outputs wheel angle in radians; CARLA
         # expects steer normalized to the vehicle's maximum wheel lock.
         import math
@@ -133,7 +143,28 @@ def main() -> None:
         print(f"bridge: max wheel lock {max_steer_rad:.2f} rad")
 
         deadline = time.time() + args.duration
+        rec_idx = 0
+        brake_ticks = 0
+        collided = False
         while time.time() < deadline:
+            if collision_event.is_set():
+                if not collided:
+                    collided = True
+                    print("bridge: collision - rule shell engaged (full brake, run ends)")
+                vehicle.apply_control(carla.VehicleControl(throttle=0.0, brake=1.0, steer=0.0))
+                if args.sync:
+                    world.tick()
+                try:
+                    img = frames.get(timeout=0.2)
+                    if record_dir:
+                        img.save_to_disk(os.path.join(record_dir, f"{rec_idx:06d}.png"))
+                        rec_idx += 1
+                except queue.Empty:
+                    pass
+                brake_ticks += 1
+                if brake_ticks >= 15:  # ~1.5s of visible braking
+                    break
+                continue
             if args.sync:
                 world.tick()
             try:
@@ -145,7 +176,8 @@ def main() -> None:
             arr = arr.reshape(img.height, img.width, 4)
             rgb = arr[:, :, :3][:, :, ::-1].tobytes()  # BGRA -> RGB
             if record_dir:
-                img.save_to_disk(os.path.join(record_dir, f"{sent:06d}.png"))
+                img.save_to_disk(os.path.join(record_dir, f"{rec_idx:06d}.png"))
+                rec_idx += 1
             try:
                 conn.sendall(struct.pack("<I", len(rgb)) + rgb)
                 sent += 1
@@ -177,6 +209,8 @@ def main() -> None:
         print("bridge: duration reached - destroying actors (the car disappearing"
               " is this teardown, not a crash)")
     finally:
+        if collision_sensor is not None:
+            collision_sensor.destroy()
         if camera is not None:
             camera.destroy()
         if vehicle is not None:
