@@ -166,6 +166,25 @@ def build_model() -> nn.Module:
     return model
 
 
+def load_flat(model: nn.Module, path: str) -> None:
+    """Loads the exported flat blob into `model` (inverse of export_flat)."""
+    flat = np.fromfile(path, dtype="<f4")
+    layers = [m for m in model[0] if isinstance(m, nn.Conv2d)]
+    layers += [m for m in model[1] if isinstance(m, nn.Linear)]
+    offset = 0
+    with torch.no_grad():
+        for layer in layers:
+            n = layer.weight.numel()
+            layer.weight.copy_(
+                torch.from_numpy(flat[offset:offset + n].reshape(layer.weight.shape)
+                                 .astype(np.float32)))
+            offset += n
+            layer.bias.copy_(
+                torch.from_numpy(flat[offset:offset + layer.bias.numel()]
+                                 .reshape(layer.bias.shape).astype(np.float32)))
+            offset += layer.bias.numel()
+
+
 def export_flat(model: nn.Module, path: str) -> None:
     model = model.to("cpu").eval()
     layers = [m for m in model[0] if isinstance(m, nn.Conv2d)]
@@ -215,6 +234,8 @@ def main() -> None:
                     help="separate validation segment (e.g. the held-out Ch2_001); "
                          "overrides the temporal split")
     ap.add_argument("--wd", type=float, default=1e-4)
+    ap.add_argument("--init-weights", default="",
+                    help="fine-tune from an exported flat blob instead of training from scratch")
     ap.add_argument("--stride", type=int, default=2,
                     help="use every Nth training frame (20Hz bags are redundant)")
     args = ap.parse_args()
@@ -244,6 +265,9 @@ def main() -> None:
     print(f"device: {device}, train={len(train_rows)}, val={len(val_rows)}")
 
     model = build_model().to(device)
+    if args.init_weights:
+        load_flat(model, args.init_weights)
+        print(f"initialized from {args.init_weights}")
     opt = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.wd)
     rng = np.random.default_rng(42)
     aug_rng = np.random.default_rng(43)
