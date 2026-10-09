@@ -57,6 +57,10 @@ def main() -> None:
     ap.add_argument("--bridge-port", type=int, default=24567)
     ap.add_argument("--duration", type=float, default=30.0)
     ap.add_argument("--throttle", type=float, default=0.25)
+    ap.add_argument("--sync", action="store_true",
+                    help="synchronous mode (deterministic acceptance runs); default is "
+                         "asynchronous, where the world runs realtime-smooth in the "
+                         "spectator window and the control loop paces on camera frames")
     args = ap.parse_args()
 
     client = carla.Client(args.host, args.port)
@@ -65,8 +69,9 @@ def main() -> None:
     print(f"bridge: connected, map {world.get_map().name}")
 
     settings = world.get_settings()
-    settings.synchronous_mode = True
-    settings.fixed_delta_seconds = 0.1
+    settings.synchronous_mode = args.sync
+    if args.sync:
+        settings.fixed_delta_seconds = 0.1
     world.apply_settings(settings)
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -105,23 +110,28 @@ def main() -> None:
         cam_bp.set_attribute("image_size_x", "640")
         cam_bp.set_attribute("image_size_y", "480")
         cam_bp.set_attribute("fov", "90")
+        if not args.sync:
+            cam_bp.set_attribute("sensor_tick", "0.1")
         camera = world.spawn_actor(
             cam_bp, carla.Transform(carla.Location(x=1.6, z=1.7)), attach_to=vehicle)
         camera.listen(frames.put)
 
+        # Steering scale: the model outputs wheel angle in radians; CARLA
+        # expects steer normalized to the vehicle's maximum wheel lock.
+        import math
+        max_steer_rad = math.radians(
+            vehicle.get_physics_control().wheels[0].max_steer_angle)
+        print(f"bridge: max wheel lock {max_steer_rad:.2f} rad")
+
         deadline = time.time() + args.duration
         while time.time() < deadline:
-            world.tick()
-            ticks += 1
-            img = None
-            wait_end = time.time() + 0.1
-            while img is None and time.time() < wait_end:
-                try:
-                    img = frames.get_nowait()
-                except queue.Empty:
-                    time.sleep(0.01)
-            if img is None:
+            if args.sync:
+                world.tick()
+            try:
+                img = frames.get(timeout=0.5)
+            except queue.Empty:
                 continue
+            ticks += 1
             arr = np.frombuffer(img.raw_data, dtype=np.uint8)
             arr = arr.reshape(img.height, img.width, 4)
             rgb = arr[:, :, :3][:, :, ::-1].tobytes()  # BGRA -> RGB
@@ -137,7 +147,7 @@ def main() -> None:
             except socket.timeout:
                 timeouts += 1
             if reply is not None:
-                steer = max(-1.0, min(1.0, struct.unpack("<f", reply)[0]))
+                steer = max(-1.0, min(1.0, struct.unpack("<f", reply)[0] / max_steer_rad))
             vehicle.apply_control(carla.VehicleControl(throttle=args.throttle, steer=steer))
             v = vehicle.get_velocity()
             speeds.append(3.6 * (v.x**2 + v.y**2 + v.z**2) ** 0.5)
@@ -153,6 +163,8 @@ def main() -> None:
                 tr = vehicle.get_transform().location
                 print(f"bridge: tick={ticks} speed={speeds[-1]:5.1f} km/h "
                       f"steer={steer:+.3f} pos=({tr.x:6.1f},{tr.y:6.1f}) timeouts={timeouts}")
+        print("bridge: duration reached - destroying actors (the car disappearing"
+              " is this teardown, not a crash)")
     finally:
         if camera is not None:
             camera.destroy()
