@@ -26,7 +26,7 @@ camera 回放 source ──map──> 预处理（BT.601 RGB→YUV、归一化�
 | M0 | 仓库骨架 + tianshu 子项目集成 + PilotNet C++ 前向 + 合成帧冒烟 | ✅ |
 | M1 | 真实数据回放推理（Ch2_002 HMB bags → 中心帧 + 转向配对 → flow 内逐帧 steering/MAE/血缘） | ✅ 33,808 帧提取（与社区规范数一致），flow 回放 PASS |
 | M2 | PilotNet 训练 + 开环评估 | ✅ 训练 HMB_1/2/4/6（29,573 帧）→ 留出段 HMB_5：**corr 0.70 / MAE 0.185**（均值基线 0.37）；C++ flow 内 MAE 0.107（前 521 帧）；torch↔C++ 前向逐点一致（fwd_check 6 位小数） |
-| M3 | CARLA 闭环（Phase B）：仿真引擎传感器桥 + 同一 flow 闭环行驶 | ⏳ |
+| M3 | CARLA 闭环（Phase B）：传感器桥 + 同一 flow 闭环行驶 | ✅ TCP 锁步桥（协议 v0：`[u32 len][RGB]` 下行 / `[f32 steer]` 上行）；验收 30s：flow 410 消息 PASS、桥 250 帧 **0 超时**、车辆行驶 ~30m（峰值 16.3 km/h，转向随场景变化）后撞墙停止——真路权重在仿真域差下属预期，**验收项为环路完整性而非驾驶质量**（域差微调见下） |
 
 数据事实：官方 `Ch2_001/final_example.csv` 是**模板假角度**（官方 README 有警告；实证：以其为标签自分割训练 corr≈0 且预测塌缩为常数）——仅作视觉素材，不作评估集；真实评估用 HMB 留出段。
 
@@ -49,12 +49,18 @@ sh scripts/download_data.sh --name Ch2_002 --url <archive.org 直链> --dest dat
 E2E_DATA_DIR=data/raw/Ch2_002_segments/HMB_5 E2E_REPLAY_INTERVAL_MS=1 ./build/pilotnet_drive
 # torch↔C++ 前向契约探针（同张量逐点比对）
 ./build/fwd_check weights/pilotnet.bin <tensor.f32>
+# M3 CARLA 闭环（三个进程：服务器 / Python 桥 / flow）
+~/carla/CarlaUE4.sh -RenderOffScreen -nosound          # 1. 无头服务器
+.venv-carla/bin/python tools/carla_bridge.py --duration 30   # 2. 传感器桥+控制
+E2E_CARLA=1 ./build/pilotnet_drive                     # 3. tianshu flow 推理
 ```
 
 环境变量：`E2E_WEIGHTS`（权重路径，默认 `weights/pilotnet.bin`）、
 `E2E_DATA_DIR`（回放模式：含元数据 csv + `center/` 帧的目录；列名容错解析，
 帧图支持 jpg/png/ppm，解码后裁剪[140,440)行再最近邻缩放到网络输入——常量与训练器镜像）、
-`E2E_REPLAY_INTERVAL_MS`（回放步进，默认 100；设 1 为离线快扫）。
+`E2E_REPLAY_INTERVAL_MS`（回放步进，默认 100；设 1 为离线快扫）、
+`E2E_CARLA[=host:port]`（闭环模式，默认 127.0.0.1:24567）、
+`E2E_CARLA_SECONDS`（闭环时长，默认 30）。
 
 ## 权重文件布局
 
