@@ -177,15 +177,24 @@ bool Dataset::frame(std::size_t i, DriveFrame* out) const {
   int w = 0;
   int h = 0;
   int n = 0;
-  // Leak-free decode into a temporary buffer, then nearest-neighbor
-  // resize into the fixed-size message.
+  // Leak-free decode into a temporary buffer, then the shared
+  // crop+nearest-resize into the fixed-size message.
   stbi_uc* data = stbi_load(rows_[i].image_path.c_str(), &w, &h, &n, 3);
   if (data == nullptr) {
     static_cast<void>(std::fprintf(stderr, "dataset: cannot decode '%s' (%s)\n",
                                    rows_[i].image_path.c_str(), stbi_failure_reason()));
     return false;
   }
-  out->t = i;
+  const bool ok = rgb_to_frame(data, w, h, i, out);
+  stbi_image_free(data);
+  return ok;
+}
+
+bool rgb_to_frame(const std::uint8_t* rgb, int w, int h, std::uint64_t t, DriveFrame* out) {
+  if (rgb == nullptr || w <= 0 || h <= 0) {
+    return false;
+  }
+  out->t = t;
   const int crop_h = (h > kCropTop + kCropBottom + 100) ? (h - kCropTop - kCropBottom) : h;
   const int crop_off = (h > kCropTop + kCropBottom + 100) ? kCropTop : 0;
   for (int y = 0; y < kInH; ++y) {
@@ -194,12 +203,11 @@ bool Dataset::frame(std::size_t i, DriveFrame* out) const {
       const int sx = std::min(w - 1, (x * w) / kInW);
       const std::size_t src = (static_cast<std::size_t>(sy) * w + sx) * 3;
       const std::size_t dst = (static_cast<std::size_t>(y) * kInW + x) * 3;
-      out->px[dst] = data[src];
-      out->px[dst + 1] = data[src + 1];
-      out->px[dst + 2] = data[src + 2];
+      out->px[dst] = rgb[src];
+      out->px[dst + 1] = rgb[src + 1];
+      out->px[dst + 2] = rgb[src + 2];
     }
   }
-  stbi_image_free(data);
   return true;
 }
 

@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+# Copyright 2026 Pride Leong.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""CARLA bridge: the Python half of the M3 closed loop.
+
+Relays RGB camera frames from CARLA to the tianshu flow over TCP and
+applies the returned steering to the ego vehicle. Protocol v0 (little
+endian): bridge -> flow [u32 length][RGB bytes], flow -> bridge [f32
+steer]. The loop is lockstep: one frame per synchronous tick, the next
+tick waits for the steer reply (2s timeout holds last steer).
+
+Run against a headless server started with:
+    ./CarlaUE4.sh -RenderOffScreen -nosound
+then start the flow with E2E_CARLA=1.
+
+Driving quality is not a gate (real-road-trained weights vs simulator
+domain gap); acceptance is loop integrity at ~10 Hz for the duration.
+"""
+
+import argparse
+import queue
+import socket
+import struct
+import sys
+import time
+
+import carla
+import numpy as np
+
+
+def recv_exact(conn, n: int):
+    buf = b""
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--host", default="localhost", help="CARLA server host")
+    ap.add_argument("--port", type=int, default=2000, help="CARLA server port")
+    ap.add_argument("--bridge-port", type=int, default=24567)
+    ap.add_argument("--duration", type=float, default=30.0)
+    ap.add_argument("--throttle", type=float, default=0.25)
+    args = ap.parse_args()
+
+    client = carla.Client(args.host, args.port)
+    client.set_timeout(15.0)
+    world = client.get_world()
+    print(f"bridge: connected, map {world.get_map().name}")
+
+    settings = world.get_settings()
+    settings.synchronous_mode = True
+    settings.fixed_delta_seconds = 0.1
+    world.apply_settings(settings)
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", args.bridge_port))
+    srv.listen(1)
+    print(f"bridge: waiting for the flow on 127.0.0.1:{args.bridge_port}")
+    conn, _ = srv.accept()
+    conn.settimeout(2.0)
+    print("bridge: flow connected")
+
+    bps = world.get_blueprint_library()
+    vehicle = None
+    camera = None
+    frames: "queue.Queue[carla.Image]" = queue.Queue()
+    ticks = sent = timeouts = 0
+    steer = 0.0
+    speeds = []
+    try:
+        for sp in world.get_map().get_spawn_points():
+            vehicle = world.try_spawn_actor(bps.find("vehicle.tesla.model3"), sp)
+            if vehicle is not None:
+                break
+        if vehicle is None:
+            sys.exit("bridge: no free spawn point")
+        cam_bp = bps.find("sensor.camera.rgb")
+        cam_bp.set_attribute("image_size_x", "640")
+        cam_bp.set_attribute("image_size_y", "480")
+        cam_bp.set_attribute("fov", "90")
+        camera = world.spawn_actor(
+            cam_bp, carla.Transform(carla.Location(x=1.6, z=1.7)), attach_to=vehicle)
+        camera.listen(frames.put)
+
+        deadline = time.time() + args.duration
+        while time.time() < deadline:
+            world.tick()
+            ticks += 1
+            img = None
+            wait_end = time.time() + 0.1
+            while img is None and time.time() < wait_end:
+                try:
+                    img = frames.get_nowait()
+                except queue.Empty:
+                    time.sleep(0.01)
+            if img is None:
+                continue
+            arr = np.frombuffer(img.raw_data, dtype=np.uint8)
+            arr = arr.reshape(img.height, img.width, 4)
+            rgb = arr[:, :, :3][:, :, ::-1].tobytes()  # BGRA -> RGB
+            try:
+                conn.sendall(struct.pack("<I", len(rgb)) + rgb)
+                sent += 1
+            except OSError:
+                print("bridge: flow disconnected")
+                break
+            reply = None
+            try:
+                reply = recv_exact(conn, 4)
+            except socket.timeout:
+                timeouts += 1
+            if reply is not None:
+                steer = max(-1.0, min(1.0, struct.unpack("<f", reply)[0]))
+            vehicle.apply_control(carla.VehicleControl(throttle=args.throttle, steer=steer))
+            v = vehicle.get_velocity()
+            speeds.append(3.6 * (v.x**2 + v.y**2 + v.z**2) ** 0.5)
+            if ticks % 30 == 0:
+                tr = vehicle.get_transform().location
+                print(f"bridge: tick={ticks} speed={speeds[-1]:5.1f} km/h "
+                      f"steer={steer:+.3f} pos=({tr.x:6.1f},{tr.y:6.1f}) timeouts={timeouts}")
+    finally:
+        if camera is not None:
+            camera.destroy()
+        if vehicle is not None:
+            vehicle.destroy()
+        settings.synchronous_mode = False
+        world.apply_settings(settings)
+        conn.close()
+        srv.close()
+
+    avg = sum(speeds) / len(speeds) if speeds else 0.0
+    print(f"bridge: done ticks={ticks} frames_sent={sent} steer_timeouts={timeouts} "
+          f"avg_speed={avg:.1f} km/h")
+    print("bridge: PASS" if sent >= 50 and timeouts < sent * 0.1 else "bridge: FAIL")
+
+
+if __name__ == "__main__":
+    main()

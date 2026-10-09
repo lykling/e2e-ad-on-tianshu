@@ -54,4 +54,11 @@ class Dataset {
   std::vector<DatasetRecord> rows_;
 };
 
+// Shared preprocessing entry: converts a full-resolution RGB (HWC, uint8)
+// frame into the fixed-size DriveFrame with the same crop band and
+// nearest-neighbor sampling the trainer mirrors (CROP_TOP/CROP_BOT).
+// Used by both the dataset replay path and the CARLA bridge input.
+[[nodiscard]] bool rgb_to_frame(const std::uint8_t* rgb, int w, int h, std::uint64_t t,
+                                DriveFrame* out);
+
 }  // namespace e2e

@@ -16,11 +16,19 @@
 // RGB-to-YUV normalization -> PilotNet forward -> steering eval sink,
 // with a per-message SLA and lineage.
 //
-// Two source modes: synthetic (default; milestone-0 smoke) and dataset
-// replay (milestone 1: E2E_DATA_DIR points at a Udacity-CH2-shaped
-// directory with steering.csv + center/ frames — see data/README.md;
-// tools/make_fixture.py generates a small local fixture). With trained
-// weights the eval sink reports steering MAE against the recording.
+// Three source modes: synthetic (default; milestone-0 smoke), dataset
+// replay (milestone 1: E2E_DATA_DIR, see data/README.md), and the CARLA
+// closed loop (milestone 3: E2E_CARLA=1 — connects to the Python bridge
+// in tools/carla_bridge.py over TCP; full 640x480 RGB frames flow in,
+// steering values flow back, the bridge applies them to the vehicle).
+// Driving quality in carla mode is not a gate (real-road-trained weights
+// vs simulator domain gap); the acceptance is loop integrity.
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <cmath>
@@ -30,6 +38,7 @@
 #include <cstdlib>
 #include <exception>
 #include <string>
+#include <vector>
 
 #include "dataset.h"
 #include "messages.h"
@@ -52,6 +61,68 @@ struct EvalStats {
   std::string lineage;
 };
 
+// CARLA bridge link: TCP client against the Python bridge. The source
+// thread blocks in recv (the bridge paces at its tick rate), so the
+// lockstep needs no extra synchronization on this side.
+constexpr int kCarlaFullFrame = 640 * 480 * 3;
+
+struct CarlaLink {
+  int fd = -1;
+  bool alive = false;
+  std::vector<std::uint8_t> buf;
+};
+
+bool recv_all(int fd, void* data, std::size_t n) {
+  auto* p = static_cast<std::uint8_t*>(data);
+  std::size_t got = 0;
+  while (got < n) {
+    const ssize_t r = ::recv(fd, p + got, n - got, 0);
+    if (r <= 0) {
+      return false;
+    }
+    got += static_cast<std::size_t>(r);
+  }
+  return true;
+}
+
+bool send_all(int fd, const void* data, std::size_t n) {
+  const auto* p = static_cast<const std::uint8_t*>(data);
+  std::size_t sent = 0;
+  while (sent < n) {
+    const ssize_t r = ::send(fd, p + sent, n - sent, MSG_NOSIGNAL);
+    if (r <= 0) {
+      return false;
+    }
+    sent += static_cast<std::size_t>(r);
+  }
+  return true;
+}
+
+int carla_connect(const std::string& host, int port) {
+  for (int attempt = 0; attempt < 40; ++attempt) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+      return -1;
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<std::uint16_t>(port));
+    if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
+      ::close(fd);
+      return -1;
+    }
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+      const int nodelay = 1;
+      static_cast<void>(::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)));
+      return fd;
+    }
+    ::close(fd);
+    struct timespec ts{0, 250 * 1000 * 1000};  // 250ms between attempts
+    static_cast<void>(nanosleep(&ts, nullptr));
+  }
+  return -1;
+}
+
 }  // namespace
 
 int main() try {
@@ -60,6 +131,27 @@ int main() try {
   const bool replay = data_dir_env != nullptr;
   if (replay && !dataset.load(data_dir_env)) {
     return 3;
+  }
+  CarlaLink link;
+  const char* carla_env = std::getenv("E2E_CARLA");
+  const bool carla = carla_env != nullptr;
+  if (carla) {
+    std::string host = "127.0.0.1";
+    int port = 24567;
+    const std::string value(carla_env);
+    const auto colon = value.find(':');
+    if (colon != std::string::npos) {
+      host = value.substr(0, colon);
+      port = std::atoi(value.c_str() + colon + 1);
+    }
+    link.fd = carla_connect(host, port);
+    if (link.fd < 0) {
+      static_cast<void>(std::fprintf(stderr, "error: cannot reach the CARLA bridge at %s:%d\n",
+                                     host.c_str(), port));
+      return 3;
+    }
+    link.alive = true;
+    link.buf.resize(kCarlaFullFrame);
   }
   std::string weights_path = "weights/pilotnet.bin";
   if (const char* env = std::getenv("E2E_WEIGHTS"); env != nullptr) {
@@ -80,7 +172,17 @@ int main() try {
   if (const char* env = std::getenv("E2E_REPLAY_INTERVAL_MS"); env != nullptr) {
     interval_ms = std::max(1, std::atoi(env));
   }
-  const int run_ms = replay ? static_cast<int>(dataset.size()) * interval_ms + 5000 : 3000;
+  int run_ms = 3000;
+  if (replay) {
+    run_ms = static_cast<int>(dataset.size()) * interval_ms + 5000;
+  } else if (carla) {
+    interval_ms = 10;  // the bridge paces the loop via the blocking recv
+    int seconds = 30;
+    if (const char* env = std::getenv("E2E_CARLA_SECONDS"); env != nullptr) {
+      seconds = std::max(5, std::atoi(env));
+    }
+    run_ms = seconds * 1000 + 3000;
+  }
   tianshu::dsl::FlowBuilder builder("pilotnet_drive");
 
   // Camera source, two modes: dataset replay (milestone 1) or the
@@ -88,8 +190,19 @@ int main() try {
   // loops the dataset for the fixed run window; a failed decode leaves
   // a zero frame and Dataset::frame prints the reason.
   auto camera = builder.source<DriveFrame>(
-      "camera", std::chrono::milliseconds(interval_ms), [&dataset, replay](std::uint64_t t) {
+      "camera", std::chrono::milliseconds(interval_ms),
+      [&dataset, replay, &link](std::uint64_t t) {
         DriveFrame f{};
+        if (link.alive) {
+          std::uint32_t len = 0;
+          if (recv_all(link.fd, &len, sizeof(len)) && len == kCarlaFullFrame &&
+              recv_all(link.fd, link.buf.data(), len) &&
+              e2e::rgb_to_frame(link.buf.data(), 640, 480, t, &f)) {
+            return f;
+          }
+          link.alive = false;  // bridge closed or protocol mismatch
+          return f;
+        }
         if (replay) {
           static_cast<void>(dataset.frame(t % dataset.size(), &f));
           return f;
@@ -137,7 +250,13 @@ int main() try {
     return DriveCmd{.t = in.t, .steer = net.forward(in)};
   }).with_wcet(std::chrono::milliseconds(20));
 
-  cmd.sink([&stats, &dataset, replay](const DriveCmd& c, const tianshu::core::Lineage& lin) {
+  cmd.sink([&stats, &dataset, replay, &link](const DriveCmd& c, const tianshu::core::Lineage& lin) {
+    if (link.alive) {
+      const float steer = c.steer;
+      if (!send_all(link.fd, &steer, sizeof(steer))) {
+        link.alive = false;
+      }
+    }
     ++stats.frames;
     stats.sum += static_cast<double>(c.steer);
     if (replay) {
@@ -159,7 +278,7 @@ int main() try {
   static_cast<void>(std::printf(
       "== pilotnet_drive: %s mode (weights: %s) ==\n\n"
       "flow: %s\n",
-      replay ? "dataset replay" : "synthetic smoke",
+      carla ? "carla closed loop" : (replay ? "dataset replay" : "synthetic smoke"),
       trained ? weights_path.c_str() : "UNTRAINED zero fallback (tools/gen_weights.py)",
       flow.describe().c_str()));
   static_cast<void>(std::printf("%s", flow.sla_report().format().c_str()));
@@ -191,11 +310,14 @@ int main() try {
   static_cast<void>(std::printf("last lineage: %.200s%s\n", stats.lineage.c_str(),
                                 stats.lineage.size() > 200 ? "..." : ""));
 
-  const bool verdict = stats.frames >= 20 && !stats.lineage.empty();
+  const bool verdict = stats.frames >= (carla ? 50U : 20U) && !stats.lineage.empty();
   static_cast<void>(std::printf("\nverdict: %s (frames=%llu, lineage=%s)\n",
                                 verdict ? "PASS" : "FAIL",
                                 static_cast<unsigned long long>(stats.frames),
                                 stats.lineage.empty() ? "missing" : "ok"));
+  if (link.fd >= 0) {
+    static_cast<void>(::close(link.fd));
+  }
   return verdict ? 0 : 2;
 } catch (const std::exception& e) {
   static_cast<void>(std::fprintf(stderr, "error: %s\n", e.what()));
