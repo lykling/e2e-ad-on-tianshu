@@ -77,6 +77,14 @@ def main() -> None:
     ap.add_argument("--log-every", type=int, default=30,
                     help="telemetry print period in ticks (default 30; use 10 for "
                          "curve-entry timing analysis)")
+    ap.add_argument("--spawn-offset", type=int, default=0,
+                    help="start scanning for a free spawn point at this index "
+                         "(modulo the map's spawn point count); mirrors "
+                         "carla_collect for route diversity")
+    ap.add_argument("--record-chase", default="",
+                    help="also record a rear chase camera to this directory; "
+                         "frames are indexed to match --record for side-by-side "
+                         "composition")
     args = ap.parse_args()
 
     client = carla.Client(args.host, args.port)
@@ -102,19 +110,27 @@ def main() -> None:
     bps = world.get_blueprint_library()
     vehicle = None
     camera = None
+    chase_camera = None
     collision_sensor = None
     frames: "queue.Queue[carla.Image]" = queue.Queue()
+    chase_frames: "queue.Queue[carla.Image]" = queue.Queue()
     spectator = world.get_spectator()
     ticks = sent = timeouts = 0
     steer = 0.0
     steer_raw = 0.0  # undamped network output, telemetry only
     speeds = []
     record_dir = args.record
+    chase_dir = args.record_chase
     if record_dir:
         os.makedirs(record_dir, exist_ok=True)
         print(f"bridge: recording camera view to {record_dir}")
+    if chase_dir:
+        os.makedirs(chase_dir, exist_ok=True)
+        print(f"bridge: recording chase view to {chase_dir}")
     try:
-        for sp in world.get_map().get_spawn_points():
+        spawn_points = world.get_map().get_spawn_points()
+        for i in range(len(spawn_points)):
+            sp = spawn_points[(args.spawn_offset + i) % len(spawn_points)]
             vehicle = world.try_spawn_actor(bps.find("vehicle.tesla.model3"), sp)
             if vehicle is not None:
                 break
@@ -137,6 +153,31 @@ def main() -> None:
         camera = world.spawn_actor(
             cam_bp, carla.Transform(carla.Location(x=1.6, z=1.7)), attach_to=vehicle)
         camera.listen(frames.put)
+        if chase_dir:
+            chase_bp = bps.find("sensor.camera.rgb")
+            chase_bp.set_attribute("image_size_x", "640")
+            chase_bp.set_attribute("image_size_y", "480")
+            chase_bp.set_attribute("fov", "90")
+            if not args.sync:
+                chase_bp.set_attribute("sensor_tick", "0.1")
+            chase_camera = world.spawn_actor(
+                chase_bp, carla.Transform(carla.Location(x=-6.5, z=2.8),
+                                          carla.Rotation(pitch=-15.0)), attach_to=vehicle)
+            chase_camera.listen(chase_frames.put)
+
+        def save_chase(idx: int) -> None:
+            # Keep the latest queued chase frame; in sync mode both cameras
+            # render per world.tick(), so it matches (at most one tick late).
+            if not chase_dir:
+                return
+            latest = None
+            while True:
+                try:
+                    latest = chase_frames.get_nowait()
+                except queue.Empty:
+                    break
+            if latest is not None:
+                latest.save_to_disk(os.path.join(chase_dir, f"{idx:06d}.png"))
 
         # Rule safety shell: the net is a pure pixels->steer mapping with
         # no collision concept; on impact the shell takes over (full
@@ -169,6 +210,7 @@ def main() -> None:
                     img = frames.get(timeout=0.2)
                     if record_dir:
                         img.save_to_disk(os.path.join(record_dir, f"{rec_idx:06d}.png"))
+                        save_chase(rec_idx)
                         rec_idx += 1
                 except queue.Empty:
                     pass
@@ -188,6 +230,7 @@ def main() -> None:
             rgb = arr[:, :, :3][:, :, ::-1].tobytes()  # BGRA -> RGB
             if record_dir:
                 img.save_to_disk(os.path.join(record_dir, f"{rec_idx:06d}.png"))
+                save_chase(rec_idx)
                 rec_idx += 1
             try:
                 conn.sendall(struct.pack("<I", len(rgb)) + rgb)
@@ -232,6 +275,8 @@ def main() -> None:
     finally:
         if collision_sensor is not None:
             collision_sensor.destroy()
+        if chase_camera is not None:
+            chase_camera.destroy()
         if camera is not None:
             camera.destroy()
         if vehicle is not None:
