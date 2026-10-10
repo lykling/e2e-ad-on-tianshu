@@ -50,9 +50,14 @@ E2E_DATA_DIR=data/raw/Ch2_002_segments/HMB_5 E2E_REPLAY_INTERVAL_MS=1 ./build/pi
 # torch↔C++ 前向契约探针（同张量逐点比对）
 ./build/fwd_check weights/pilotnet.bin <tensor.f32>
 # M3 CARLA 闭环（三个进程：服务器 / Python 桥 / flow）
-~/carla/CarlaUE4.sh -RenderOffScreen -nosound          # 1. 无头服务器
-.venv-carla/bin/python tools/carla_bridge.py --duration 30   # 2. 传感器桥+控制
-E2E_CARLA=1 ./build/pilotnet_drive                     # 3. tianshu flow 推理
+# 直播观看（窗口模式）：Low 画质 3 倍流畅；笔记本 GPU 上 Epic 档是主要卡顿源，
+# 且上屏相对离屏仍有固有开销（本机实测 Epic 4.7 / Low 13.6 / 离屏 38 sim-ticks/s）
+~/carla/CarlaUE4.sh -windowed -ResX=1280 -ResY=720 -quality-level=Low   # 1a. 窗口服务器
+# 录制回放（离屏满速，出 MP4 平滑观看）：
+~/carla/CarlaUE4.sh -RenderOffScreen -nosound                            # 1b. 无头服务器
+.venv-carla/bin/python tools/carla_bridge.py --duration 60 --sync --record /tmp/rec  # 2. 桥+控制(+录制)
+ffmpeg -framerate 10 -i /tmp/rec/%06d.png -c:v libx264 -pix_fmt yuv420p -r 30 loop.mp4
+E2E_CARLA=1 E2E_WEIGHTS=weights/pilotnet_carla.bin ./build/pilotnet_drive  # 3. flow（微调权重）
 ```
 
 环境变量：`E2E_WEIGHTS`（权重路径，默认 `weights/pilotnet.bin`）、
