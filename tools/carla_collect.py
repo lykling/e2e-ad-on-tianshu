@@ -46,6 +46,16 @@ def main() -> None:
     ap.add_argument("--out", default="data/carla_sim/Town10HD")
     ap.add_argument("--minutes", type=float, default=10.0, help="sim minutes to collect")
     ap.add_argument("--speed-floor", type=float, default=1.5, help="m/s; slower frames skipped")
+    ap.add_argument("--rotate-every", type=float, default=0.0,
+                    help="seconds between in-run spawn teleports (default off: teleporting "
+                         "strands the autopilot; use short bursts at different "
+                         "--spawn-offset values for route diversity instead)")
+    ap.add_argument("--spawn-offset", type=int, default=0,
+                    help="start scanning spawn points from this index (burst diversity)")
+    ap.add_argument("--tick-offset", type=int, default=0,
+                    help="add this to frame indices (append mode naming)")
+    ap.add_argument("--append", action="store_true",
+                    help="append to the csv instead of rewriting (burst collection)")
     args = ap.parse_args()
 
     center_dir = os.path.join(args.out, "center")
@@ -71,6 +81,13 @@ def main() -> None:
     else:
         sys.exit("collect: world never became ready")
 
+    # The traffic manager must be told about synchronous mode explicitly:
+    # with the world sync and the TM async, registered vehicles never
+    # receive commands and stand still forever (every spawn looks like a
+    # dead spot). Flakily auto-syncs on some servers; never rely on it.
+    tm = client.get_trafficmanager(8000)
+    tm.set_synchronous_mode(True)
+
     bps = world.get_blueprint_library()
     vehicle = None
     camera = None
@@ -79,11 +96,12 @@ def main() -> None:
     spawn_cursor = 0
 
     def spawn_ego():
-        # (Re)spawn the autopilot pair; CARLA occasionally destroys the ego
-        # mid-run, and some spawn points are traffic-manager dead spots the
-        # autopilot never leaves - rotate through points on every spawn and
-        # let the stall detector in the loop trigger the next rotation.
+        # Burst mode: start scanning from the offset for route diversity;
+        # destroying+respawning mid-run races sensor callbacks (client C++
+        # crash) and teleporting strands the autopilot, so diversity comes
+        # from SHORT SESSIONS at different offsets, each with one teardown.
         nonlocal vehicle, camera, spawn_cursor
+        spawn_cursor = args.spawn_offset
         for _ in range(len(spawn_points)):
             sp = spawn_points[spawn_cursor % len(spawn_points)]
             spawn_cursor += 1
@@ -113,8 +131,12 @@ def main() -> None:
     # unbounded sync ticking (save_to_disk backpressure stalls the sensor
     # pipeline and world.tick() deadlocks); at 10Hz recording is proven.
     next_tick = time.time() + 0.1
-    with open(os.path.join(args.out, "steering.csv"), "w") as csv:
-        csv.write("timestamp,frame,steering_angle\n")
+    last_spawn_tick = 0
+    csv_path = os.path.join(args.out, "steering.csv")
+    write_header = not (args.append and os.path.exists(csv_path))
+    with open(csv_path, "a" if args.append else "w") as csv:
+        if write_header:
+            csv.write("timestamp,frame,steering_angle\n")
         for tick in range(total_ticks):
             time.sleep(max(0.0, next_tick - time.time()))
             next_tick += 0.1
@@ -133,27 +155,20 @@ def main() -> None:
             if speed < args.speed_floor:
                 skipped_slow += 1
                 stalled += 1
-                if stalled > 60:  # ~6s without moving: dead spawn, rotate
-                    print(f"collect: ego stalled at tick {tick}, rotating spawn point")
-                    stalled = 0
-                    try:
-                        camera.stop()
-                        camera.destroy()
-                        vehicle.destroy()
-                    except RuntimeError:
-                        pass
-                    if spawn_ego() is None:
-                        print("collect: no free spawn point, stopping")
-                        break
+                if stalled > 90:  # ~9s stuck: this spawn is a dead spot for
+                    # the autopilot - end the burst, the next one starts
+                    # from a different offset (diversity by construction)
+                    print(f"collect: ego stalled at tick {tick}, ending burst early")
+                    break
                 continue
             stalled = 0
             try:
                 img = frames.get(timeout=0.5)
             except queue.Empty:
                 continue
-            name = f"{tick:07d}.png"
+            name = f"{args.tick_offset + tick:07d}.png"
             img.save_to_disk(os.path.join(center_dir, name))
-            csv.write(f"{tick * 100},{name},{steer_rad:.6f}\n")
+            csv.write(f"{(args.tick_offset + tick) * 100},{name},{steer_rad:.6f}\n")
             kept += 1
             if tick % 300 == 0:
                 csv.flush()
@@ -174,6 +189,7 @@ def main() -> None:
             vehicle.destroy()
     except RuntimeError:
         pass
+    tm.set_synchronous_mode(False)
     settings.synchronous_mode = False
     world.apply_settings(settings)
 
