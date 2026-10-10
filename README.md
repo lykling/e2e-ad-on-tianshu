@@ -27,6 +27,7 @@ camera 回放 source ──map──> 预处理（BT.601 RGB→YUV、归一化�
 | M1 | 真实数据回放推理（Ch2_002 HMB bags → 中心帧 + 转向配对 → flow 内逐帧 steering/MAE/血缘） | ✅ 33,808 帧提取（与社区规范数一致），flow 回放 PASS |
 | M2 | PilotNet 训练 + 开环评估 | ✅ 训练 HMB_1/2/4/6（29,573 帧）→ 留出段 HMB_5：**corr 0.70 / MAE 0.185**（均值基线 0.37）；C++ flow 内 MAE 0.107（前 521 帧）；torch↔C++ 前向逐点一致（fwd_check 6 位小数） |
 | M3 | CARLA 闭环（Phase B）：传感器桥 + 同一 flow 闭环行驶 | ✅ TCP 锁步桥（协议 v0：`[u32 len][RGB]` 下行 / `[f32 steer]` 上行）；验收 30s：flow 410 消息 PASS、桥 250 帧 **0 超时**、车辆行驶 ~30m（峰值 16.3 km/h，转向随场景变化）后撞墙停止——真路权重在仿真域差下属预期，**验收项为环路完整性而非驾驶质量**（域差微调见下） |
+| M4 | CARLA 闭环驾驶距离迭代（曲线均衡微调 × 速度策略） | ✅ 71 m → **~91 m**（`--steer-balance 0.5` + `--export-last` sim-only 微调；桥 `--throttle 0.12` ≈5 km/h；归因到 x≈25.5 路口路缘：先偏左车道再 S 回正削右路缘，跨 4.4-7.9 km/h 均复现，属车道居中精度（数据问题）而非标定问题） |
 
 数据事实：官方 `Ch2_001/final_example.csv` 是**模板假角度**（官方 README 有警告；实证：以其为标签自分割训练 corr≈0 且预测塌缩为常数）——仅作视觉素材，不作评估集；真实评估用 HMB 留出段。
 
@@ -56,6 +57,8 @@ E2E_DATA_DIR=data/raw/Ch2_002_segments/HMB_5 E2E_REPLAY_INTERVAL_MS=1 ./build/pi
 # 录制回放（离屏满速，出 MP4 平滑观看）：
 ~/carla/CarlaUE4.sh -RenderOffScreen -nosound                            # 1b. 无头服务器
 .venv-carla/bin/python tools/carla_bridge.py --duration 60 --sync --record /tmp/rec  # 2. 桥+控制(+录制)
+#    速度策略：--throttle 0.12（≈5 km/h）给弯道留反应余量（71 m→91 m 关键之一）；
+#    转向标定旋钮（默认关）：--steer-alpha EMA / --steer-rate 每帧限幅；--log-every 10 细化遥测
 ffmpeg -framerate 10 -i /tmp/rec/%06d.png -c:v libx264 -pix_fmt yuv420p -r 30 loop.mp4
 E2E_CARLA=1 E2E_WEIGHTS=weights/pilotnet_carla.bin ./build/pilotnet_drive  # 3. flow（微调权重）
 ```
