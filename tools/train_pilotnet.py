@@ -238,6 +238,12 @@ def main() -> None:
                     help="fine-tune from an exported flat blob instead of training from scratch")
     ap.add_argument("--stride", type=int, default=2,
                     help="use every Nth training frame (20Hz bags are redundant)")
+    ap.add_argument("--steer-balance", type=float, default=0.0,
+                    help="target fraction of curve frames (|steer| > 0.05 rad) in "
+                         "the training corpus; straight frames are randomly "
+                         "downsampled to reach it (0 = off, keep every frame). "
+                         "Straight-dominated corpora teach the net to understeer "
+                         "at curve entries in closed loop.")
     args = ap.parse_args()
 
     rows = []
@@ -250,6 +256,17 @@ def main() -> None:
     else:
         n_val = int(len(rows) * args.val_frac)
         train_rows, val_rows = rows[:len(rows) - n_val], rows[len(rows) - n_val:]
+    if args.steer_balance > 0.0:
+        curve = [r for r in train_rows if abs(r[1]) > 0.05]
+        straight = [r for r in train_rows if abs(r[1]) <= 0.05]
+        keep = min(len(straight),
+                   int(len(curve) * (1.0 - args.steer_balance) / args.steer_balance))
+        bal_rng = np.random.default_rng(44)
+        picked = [straight[i] for i in bal_rng.choice(len(straight), keep, replace=False)]
+        train_rows = curve + picked
+        print(f"steer-balance: {len(curve)} curve + {keep}/{len(straight)} straight "
+              f"kept -> curve fraction {len(curve) / len(train_rows):.2f} "
+              f"(target {args.steer_balance:.2f})")
     ys_all = np.array([y for _, y in rows + val_rows], dtype=np.float32)
     print(f"angles: mean={ys_all.mean():+.4f} std={ys_all.std():.4f} "
           f"min={ys_all.min():+.4f} max={ys_all.max():+.4f}")
