@@ -67,6 +67,16 @@ def main() -> None:
                     help="directory for saving the ego camera view as PNGs (encode "
                          "afterwards with ffmpeg; the intended way to watch the loop "
                          "on hosts whose on-screen 3D present path is slow)")
+    ap.add_argument("--steer-alpha", type=float, default=1.0,
+                    help="steer EMA factor: cmd = alpha*net + (1-alpha)*prev "
+                         "(1.0 = off, no smoothing; 0.5/0.3 used for damping "
+                         "overcorrection oscillation)")
+    ap.add_argument("--steer-rate", type=float, default=0.0,
+                    help="per-frame wheel-angle rate limit in rad (0 = off); bounds "
+                         "how fast the commanded steer may change between ticks")
+    ap.add_argument("--log-every", type=int, default=30,
+                    help="telemetry print period in ticks (default 30; use 10 for "
+                         "curve-entry timing analysis)")
     args = ap.parse_args()
 
     client = carla.Client(args.host, args.port)
@@ -97,6 +107,7 @@ def main() -> None:
     spectator = world.get_spectator()
     ticks = sent = timeouts = 0
     steer = 0.0
+    steer_raw = 0.0  # undamped network output, telemetry only
     speeds = []
     record_dir = args.record
     if record_dir:
@@ -190,7 +201,16 @@ def main() -> None:
             except socket.timeout:
                 timeouts += 1
             if reply is not None:
-                steer = max(-1.0, min(1.0, struct.unpack("<f", reply)[0] / max_steer_rad))
+                steer_raw = max(-1.0, min(1.0, struct.unpack("<f", reply)[0] / max_steer_rad))
+                # Damping knobs (default off: alpha=1, rate=0): EMA plus an
+                # optional rate limit, in normalized steer units despite
+                # --steer-rate being given in rad. Counters overcorrection
+                # oscillation from weights with oversized output range.
+                cmd = args.steer_alpha * steer_raw + (1.0 - args.steer_alpha) * steer
+                if args.steer_rate > 0.0:
+                    rate_norm = args.steer_rate / max_steer_rad
+                    cmd = max(steer - rate_norm, min(steer + rate_norm, cmd))
+                steer = cmd
             vehicle.apply_control(carla.VehicleControl(throttle=args.throttle, steer=steer))
             v = vehicle.get_velocity()
             speeds.append(3.6 * (v.x**2 + v.y**2 + v.z**2) ** 0.5)
@@ -202,10 +222,11 @@ def main() -> None:
                 carla.Location(x=tr.location.x - fwd.x * 8, y=tr.location.y - fwd.y * 8,
                                z=tr.location.z + 4),
                 carla.Rotation(pitch=-15.0, yaw=tr.rotation.yaw)))
-            if ticks % 30 == 0:
+            if ticks % args.log_every == 0:
                 tr = vehicle.get_transform().location
                 print(f"bridge: tick={ticks} speed={speeds[-1]:5.1f} km/h "
-                      f"steer={steer:+.3f} pos=({tr.x:6.1f},{tr.y:6.1f}) timeouts={timeouts}")
+                      f"steer={steer:+.3f} raw={steer_raw:+.3f} "
+                      f"pos=({tr.x:6.1f},{tr.y:6.1f}) timeouts={timeouts}")
         print("bridge: duration reached - destroying actors (the car disappearing"
               " is this teardown, not a crash)")
     finally:
