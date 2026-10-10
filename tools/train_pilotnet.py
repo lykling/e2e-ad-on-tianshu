@@ -244,6 +244,12 @@ def main() -> None:
                          "downsampled to reach it (0 = off, keep every frame). "
                          "Straight-dominated corpora teach the net to understeer "
                          "at curve entries in closed loop.")
+    ap.add_argument("--export-last", action="store_true",
+                    help="export the final epoch instead of the best-val checkpoint. "
+                         "Use when the val split's distribution mismatches the "
+                         "closed-loop objective (e.g. straight-heavy val tail "
+                         "rewards conservative outputs and hides curve authority "
+                         "learned in later epochs).")
     args = ap.parse_args()
 
     rows = []
@@ -328,8 +334,11 @@ def main() -> None:
         if epoch % 5 == 0 or epoch == 1 or epoch == args.epochs:
             print(f"epoch {epoch:3d}  train_mse={np.mean(losses):.5f}  val_mae={val_mae:.4f}")
 
-    print(f"best val_mae={best['mae']:.4f} at epoch {best['epoch']}; exporting that checkpoint")
-    model.load_state_dict(best["state"])
+    if args.export_last:
+        print("export-last: exporting the final epoch checkpoint")
+    else:
+        print(f"best val_mae={best['mae']:.4f} at epoch {best['epoch']}; exporting that checkpoint")
+        model.load_state_dict(best["state"])
     export_flat(model, args.out)
 
 
