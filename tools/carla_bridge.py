@@ -115,6 +115,7 @@ def main() -> None:
     frames: "queue.Queue[carla.Image]" = queue.Queue()
     chase_frames: "queue.Queue[carla.Image]" = queue.Queue()
     spectator = world.get_spectator()
+    carla_map = world.get_map()
     ticks = sent = timeouts = 0
     steer = 0.0
     steer_raw = 0.0  # undamped network output, telemetry only
@@ -267,9 +268,16 @@ def main() -> None:
                 carla.Rotation(pitch=-15.0, yaw=tr.rotation.yaw)))
             if ticks % args.log_every == 0:
                 tr = vehicle.get_transform().location
+                wp = carla_map.get_waypoint(tr)
+                ctr = wp.transform
+                right = ctr.get_right_vector()
+                # Signed lateral offset from the lane centerline (+ = right)
+                off = ((tr.x - ctr.location.x) * right.x
+                       + (tr.y - ctr.location.y) * right.y)
                 print(f"bridge: tick={ticks} speed={speeds[-1]:5.1f} km/h "
                       f"steer={steer:+.3f} raw={steer_raw:+.3f} "
-                      f"pos=({tr.x:6.1f},{tr.y:6.1f}) timeouts={timeouts}")
+                      f"pos=({tr.x:6.1f},{tr.y:6.1f}) off={off:+.2f} "
+                      f"j={int(wp.is_junction)} timeouts={timeouts}")
         print("bridge: duration reached - destroying actors (the car disappearing"
               " is this teardown, not a crash)")
     finally:
