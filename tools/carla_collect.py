@@ -56,10 +56,24 @@ def main() -> None:
                     help="add this to frame indices (append mode naming)")
     ap.add_argument("--append", action="store_true",
                     help="append to the csv instead of rewriting (burst collection)")
+    ap.add_argument("--lr-cameras", action="store_true",
+                    help="mount left/right cameras at y=-1/+1 and record "
+                         "PilotNet-style recovery views with adjusted labels")
+    ap.add_argument("--lr-offset-rad", type=float, default=0.15,
+                    help="steer label added to left-camera rows (subtracted on "
+                         "right); corrects roughly a 1 m lateral offset")
+    ap.add_argument("--image-ext", default="jpg", choices=("jpg", "png"),
+                    help="server-side frame encoder (jpg: smaller and cheaper "
+                         "to encode than png)")
     args = ap.parse_args()
 
     center_dir = os.path.join(args.out, "center")
     os.makedirs(center_dir, exist_ok=True)
+    cam_frames: "dict[str, queue.Queue]" = {"center": queue.Queue()}
+    if args.lr_cameras:
+        for side in ("left", "right"):
+            os.makedirs(os.path.join(args.out, side), exist_ok=True)
+            cam_frames[side] = queue.Queue()
 
     client = carla.Client(args.host, args.port)
     client.set_timeout(30.0)
@@ -90,8 +104,8 @@ def main() -> None:
 
     bps = world.get_blueprint_library()
     vehicle = None
-    camera = None
-    frames: "queue.Queue[carla.Image]" = queue.Queue()
+    cameras: list = []
+    frames: "queue.Queue[carla.Image]" = cam_frames["center"]
     spawn_points = world.get_map().get_spawn_points()
     spawn_cursor = 0
 
@@ -100,7 +114,7 @@ def main() -> None:
         # destroying+respawning mid-run races sensor callbacks (client C++
         # crash) and teleporting strands the autopilot, so diversity comes
         # from SHORT SESSIONS at different offsets, each with one teardown.
-        nonlocal vehicle, camera, spawn_cursor
+        nonlocal vehicle, cameras, spawn_cursor
         spawn_cursor = args.spawn_offset
         for _ in range(len(spawn_points)):
             sp = spawn_points[spawn_cursor % len(spawn_points)]
@@ -111,13 +125,21 @@ def main() -> None:
         if vehicle is None:
             return None
         vehicle.set_autopilot(True)
+        for q in cam_frames.values():  # drop stale frames from a dead ego
+            while not q.empty():
+                q.get_nowait()
+        lateral = {"center": 0.0, "left": -1.0, "right": 1.0}
         cam_bp = bps.find("sensor.camera.rgb")
         cam_bp.set_attribute("image_size_x", "640")
         cam_bp.set_attribute("image_size_y", "480")
         cam_bp.set_attribute("fov", "90")
-        camera = world.spawn_actor(
-            cam_bp, carla.Transform(carla.Location(x=1.6, z=1.7)), attach_to=vehicle)
-        camera.listen(frames.put)
+        for name, q in cam_frames.items():
+            cam = world.spawn_actor(
+                cam_bp,
+                carla.Transform(carla.Location(x=1.6, y=lateral[name], z=1.7)),
+                attach_to=vehicle)
+            cameras.append(cam)
+            cam.listen(q.put)
         return vehicle
 
     if spawn_ego() is None:
@@ -136,7 +158,7 @@ def main() -> None:
     write_header = not (args.append and os.path.exists(csv_path))
     with open(csv_path, "a" if args.append else "w") as csv:
         if write_header:
-            csv.write("timestamp,frame,steering_angle\n")
+            csv.write("timestamp,frame,camera,steering_angle\n")
         for tick in range(total_ticks):
             time.sleep(max(0.0, next_tick - time.time()))
             next_tick += 0.1
@@ -166,9 +188,25 @@ def main() -> None:
                 img = frames.get(timeout=0.5)
             except queue.Empty:
                 continue
-            name = f"{args.tick_offset + tick:07d}.png"
-            img.save_to_disk(os.path.join(center_dir, name))
-            csv.write(f"{(args.tick_offset + tick) * 100},{name},{steer_rad:.6f}\n")
+            name = f"{args.tick_offset + tick:07d}.{args.image_ext}"
+            saved = {"center": img}
+            for side in ("left", "right"):
+                if side in cam_frames:
+                    try:
+                        saved[side] = cam_frames[side].get(timeout=0.3)
+                    except queue.Empty:
+                        pass
+            for cname, cimg in saved.items():
+                cimg.save_to_disk(os.path.join(args.out, cname, name))
+                # Left/right mounts see the road as if the car sat ~1 m off
+                # center; the adjusted label is the steering that recovers
+                # from that offset (the recovery behavior we want to teach).
+                label = steer_rad
+                if cname == "left":
+                    label += args.lr_offset_rad
+                elif cname == "right":
+                    label -= args.lr_offset_rad
+                csv.write(f"{(args.tick_offset + tick) * 100},{name},{cname},{label:.6f}\n")
             kept += 1
             if tick % 300 == 0:
                 csv.flush()
@@ -178,12 +216,12 @@ def main() -> None:
 
     print(f"collect: done kept={kept} skipped_slow={skipped_slow} respawns={respawns}")
 
-    try:
-        if camera is not None:
-            camera.stop()
-            camera.destroy()
-    except RuntimeError:
-        pass
+    for cam in cameras:
+        try:
+            cam.stop()
+            cam.destroy()
+        except RuntimeError:
+            pass
     try:
         if vehicle is not None:
             vehicle.destroy()

@@ -73,8 +73,8 @@ def find_csv(seg: str) -> str:
     return ""
 
 
-def resolve_frame(seg: str, cell: str) -> str:
-    for prefix in (os.path.join(seg, "center"), seg):
+def resolve_frame(seg: str, cell: str, camera: str = "center") -> str:
+    for prefix in (os.path.join(seg, camera), os.path.join(seg, "center"), seg):
         for suffix in ("", ".jpg", ".png"):
             candidate = os.path.join(prefix, cell + suffix)
             if os.path.isfile(candidate):
@@ -98,19 +98,25 @@ def load_rows(seg: str):
         header = [h.strip() for h in next(reader)]
         ic_steer = col_index(header, STEER_ALIASES)
         ic_frame = col_index(header, FRAME_ALIASES)
+        ic_cam = col_index(header, ("camera",))
         if ic_steer < 0 or ic_frame < 0:
             sys.exit(f"error: {meta} lacks steering/frame columns")
-        rows, skipped = [], 0
+        rows, skipped, per_cam = [], 0, {}
         for cells in reader:
             if len(cells) <= max(ic_steer, ic_frame):
                 skipped += 1
                 continue
-            path = resolve_frame(seg, cells[ic_frame].strip())
+            camera = "center"
+            if ic_cam >= 0 and len(cells) > ic_cam and cells[ic_cam].strip():
+                camera = cells[ic_cam].strip()
+            path = resolve_frame(seg, cells[ic_frame].strip(), camera)
             if not path:
                 skipped += 1
                 continue
             rows.append((path, float(cells[ic_steer])))
-    print(f"dataset: {len(rows)} frames from {meta} (skipped {skipped})")
+            per_cam[camera] = per_cam.get(camera, 0) + 1
+    cam_note = f" per_cam={per_cam}" if len(per_cam) > 1 else ""
+    print(f"dataset: {len(rows)} frames from {meta} (skipped {skipped}){cam_note}")
     return rows
 
 
