@@ -250,7 +250,7 @@ def with_state_planes(batch: np.ndarray, cmds: np.ndarray,
     """
     planes = np.zeros((len(batch), CMD_PLANES + 1) + batch.shape[2:], dtype=np.float32)
     planes[np.arange(len(batch)), cmds] = 1.0
-    planes[:, CMD_PLANES] = v_norm
+    planes[:, CMD_PLANES] = v_norm[:, None, None]
     return np.concatenate([batch, planes], axis=1)
 
 
