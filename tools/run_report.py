@@ -78,12 +78,15 @@ def main() -> None:
 
     # Lane compliance on non-junction samples only: the waypoint
     # projection inside junction boxes is unreliable, so |off| there is
-    # reported for information, not judged. A lane is ~3.5 m wide, so
-    # |off| > 2.5 m on a straight means the center of the car sits in
-    # the adjacent (typically oncoming) lane.
+    # reported for information, not judged. ~3.5 m lanes put the
+    # adjacent-lane center at |off| ~3.5 and its near edge at ~1.75;
+    # with a ~0.9 m car half-width the WHEELS touch the outer line from
+    # |off| ~0.8 on. off is signed: + right of center, - left (toward
+    # the double yellow in right-hand traffic).
     straight = [r for r in rows if r["j"] == 0]
     in_junc = [r for r in rows if r["j"] == 1]
     wrong = [r for r in straight if abs(r["off"]) > 2.5]
+    touch = [r for r in straight if abs(r["off"]) > 0.8]
     wrong_eps = sum(1 for a, b in zip(straight, straight[1:])
                     if abs(b["off"]) > 2.5 and abs(a["off"]) <= 2.5)
     junc_bad = sum(1 for r in in_junc if abs(r["off"]) > 4.0)
@@ -95,10 +98,15 @@ def main() -> None:
     print(f"decel events  : {decel} (sampled >4 -> <2 km/h)")
     print(f"speed km/h    : min={min(kmh):.1f} mean={sum(kmh)/len(kmh):.1f} "
           f"max={max(kmh):.1f} | samples under 1 km/h: {under1}")
-    print(f"lane compliance (non-junction n={len(straight)}): "
-          f"wrong-side {len(wrong)} samples "
-          f"({100.0 * len(wrong) / max(1, len(straight)):.0f}%), "
-          f"{wrong_eps} episodes | junction |off|>4m: {junc_bad} samples")
+    if straight:
+        signed = [r["off"] for r in straight]
+        print(f"lane compliance (non-junction n={len(straight)}): "
+              f"signed off mean={sum(signed)/len(signed):+.2f} m | "
+              f"wheels-past-line(|off|>0.8) {len(touch)} samples "
+              f"({100.0 * len(touch) / len(straight):.0f}%) | wrong-side "
+              f"(|off|>2.5) {len(wrong)} samples "
+              f"({100.0 * len(wrong) / len(straight):.0f}%), "
+              f"{wrong_eps} episodes | junction |off|>4m: {junc_bad} samples")
     if wrong:
         worst = max(straight, key=lambda r: abs(r["off"]))
         print(f"worst straight off: {worst['off']:+.2f} m at pos "

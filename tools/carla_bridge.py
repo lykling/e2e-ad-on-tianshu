@@ -69,20 +69,24 @@ def main() -> None:
     ap.add_argument("--duration", type=float, default=30.0)
     ap.add_argument("--throttle", type=float, default=0.3,
                     help="max throttle the P controller may command")
-    ap.add_argument("--vmax", type=float, default=2.2,
-                    help="v_des clamp [m/s]. Defaults are the closed-loop "
-                         "validated envelope: the steering weights were "
-                         "trained at 5-8 m/s but closed-loop authority is "
-                         "only proven up to ~1.5 m/s actual (14 km/h "
-                         "crashes at the spawn junction; 2.2 commanded "
-                         "tracks to ~1.5 actual through P droop)")
+    ap.add_argument("--vmax", type=float, default=3.0,
+                    help="v_des clamp [m/s]. Defaults track the M6-proven "
+                         "regime: commanded 3.0 settles to ~2.2-2.3 m/s "
+                         "actual through P droop (the steering weights' "
+                         "validated cruise; 14 km/h crashes at the spawn "
+                         "junction, crawling starves junction crossings "
+                         "against the light phases)")
     ap.add_argument("--vfloor", type=float, default=1.5,
                     help="progress floor on v_des [m/s] while NOT held by a red "
                          "light - the imitation corpus barely demonstrates "
                          "launching from standstill (red-light equilibria "
                          "dominate v=0 scenes), so the rule shell guarantees "
                          "forward progress")
-    ap.add_argument("--thr-kp", type=float, default=0.15,
+    ap.add_argument("--creep-speed", type=float, default=0.8,
+                    help="crawl speed [m/s] toward the stop line while held "
+                         "but still >8 m from the light (stop where the line "
+                         "is, not where the trigger zone caught the car)")
+    ap.add_argument("--thr-kp", type=float, default=0.2,
                     help="throttle gain per m/s of (v_des - v)")
     ap.add_argument("--brake-kp", type=float, default=0.25,
                     help="brake gain per m/s of (v - v_des)")
@@ -316,26 +320,33 @@ def main() -> None:
                 steer = cmd
             v_des_list.append(v_des)
             # Rule shell on longitudinal legality: a red/yellow light ahead
-            # of a not-yet-committed car forces a full stop target; without
-            # one, the progress floor keeps the net's standstill equilibria
-            # from deadlocking the demo (launch was never demonstrated).
+            # of a not-yet-committed car forces a stop; once inside the
+            # junction box the car commits and drives through (braking
+            # mid-junction blocks the box and eats the remaining phase).
+            # A held car far from the stop line creeps up to it instead
+            # of stopping wherever the trigger zone caught it (the
+            # is_at_traffic_light trigger starts well before the line).
             held = False
-            if v_ms < 4.0:
-                # Yellow holds up to 4 m/s (a yellow caught mid-approach
-                # must still stop; the old 2 m/s gate let crawlers slip
-                # through on yellow), red keeps the strict near-stop gate.
-                strict = 2.0 if (vehicle.is_at_traffic_light()
-                                 and vehicle.get_traffic_light_state()
-                                 == carla.TrafficLightState.Red) else 4.0
+            creep = False
+            if v_ms < 4.0 and not wp_now.is_junction:
                 try:
-                    held = (vehicle.is_at_traffic_light()
-                            and vehicle.get_traffic_light_state()
+                    light = vehicle.get_traffic_light()
+                    state = vehicle.get_traffic_light_state()
+                    if (light is not None and state
                             in (carla.TrafficLightState.Red,
-                                carla.TrafficLightState.Yellow)
-                            and v_ms < strict)
+                                carla.TrafficLightState.Yellow)):
+                        strict = (2.0 if state == carla.TrafficLightState.Red
+                                  else 4.0)
+                        if v_ms < strict:
+                            held = True
+                            creep = (vehicle.get_location()
+                                     .distance(light.get_location()) > 8.0)
                 except RuntimeError:
                     pass
-            v_eff = 0.0 if held else max(v_des, args.vfloor)
+            if held:
+                v_eff = args.creep_speed if creep else 0.0
+            else:
+                v_eff = max(v_des, args.vfloor)
             err = v_eff - v_ms
             if v_eff < 0.3 and v_ms < 0.3:
                 throttle_cmd, brake_cmd = 0.0, 1.0  # hold a full stop
