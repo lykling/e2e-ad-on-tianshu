@@ -18,6 +18,11 @@ weight layout) and the C++ preprocessing exactly (nearest-neighbor
 sampling indices, BT.601 YUV constants, [0,1] scaling, CHW planes), so a
 model trained here serves bit-compatibly in pilotnet_drive.
 
+Two-output head (Phase S): the last FC layer is 2-wide - steering [rad]
+and desired speed, the latter normalized by SPEED_SCALE (m/s) and
+denormalized in the C++ forward. Rows whose csv lacks a speed column
+contribute to the steering loss only (masked speed term).
+
 Dataset layout: same as the C++ loader — a segment directory with a
 metadata csv (steering.csv / interpolated.csv / final_example.csv, then
 any csv) whose steering and frame columns are resolved by alias
@@ -27,6 +32,7 @@ found under center/ or the segment root with optional .jpg/.png.
 
 import argparse
 import csv as csv_mod
+import math
 import os
 import sys
 
@@ -48,13 +54,22 @@ CROP_TOP, CROP_BOT = 140, 40
 # channels - the net starts as a pure image net and learns to use the
 # command during fine-tuning.
 CONV = [(6, 24, 5, 2), (24, 36, 5, 2), (36, 48, 5, 2), (48, 64, 3, 1), (64, 64, 3, 1)]
-FC = [100, 50, 10, 1]
+# Two outputs: [steer rad, speed/SPEED_SCALE]. Older blobs with a 1-wide
+# head warm-start by copying the steer column and initializing the speed
+# column to zero with a cruise bias (see load_flat).
+FC = [100, 50, 10, 2]
 FLAT = 1152
 CMD_PLANES = 3
+# Mirrored with src/pilotnet.h (kSpeedScale / kCruiseNorm): the speed
+# head output is v/SPEED_SCALE, and warm-started speed biases start at
+# CRUISE_NORM*SPEED_SCALE m/s so a steer-only blob serves like a cruise.
+SPEED_SCALE = 15.0
+CRUISE_NORM = 0.35
 
 CSV_PRIORITY = ("steering.csv", "interpolated.csv", "final_example.csv")
 STEER_ALIASES = ("steering_angle", "angle", "steering")
 FRAME_ALIASES = ("frame", "filename", "image", "frame_id")
+SPEED_ALIASES = ("speed", "vel", "velocity")
 
 
 def param_count() -> int:
@@ -106,6 +121,7 @@ def load_rows(seg: str):
         ic_frame = col_index(header, FRAME_ALIASES)
         ic_cam = col_index(header, ("camera",))
         ic_cmd = col_index(header, ("command",))
+        ic_speed = col_index(header, SPEED_ALIASES)
         if ic_steer < 0 or ic_frame < 0:
             sys.exit(f"error: {meta} lacks steering/frame columns")
         rows, skipped, per_cam = [], 0, {}
@@ -119,11 +135,17 @@ def load_rows(seg: str):
             cmd = 0
             if ic_cmd >= 0 and len(cells) > ic_cmd and cells[ic_cmd].strip():
                 cmd = int(cells[ic_cmd])
+            speed = None
+            if ic_speed >= 0 and len(cells) > ic_speed and cells[ic_speed].strip():
+                try:
+                    speed = float(cells[ic_speed])
+                except ValueError:
+                    pass
             path = resolve_frame(seg, cells[ic_frame].strip(), camera)
             if not path:
                 skipped += 1
                 continue
-            rows.append((path, float(cells[ic_steer]), cmd))
+            rows.append((path, float(cells[ic_steer]), cmd, speed))
             per_cam[camera] = per_cam.get(camera, 0) + 1
     cam_note = f" per_cam={per_cam}" if len(per_cam) > 1 else ""
     print(f"dataset: {len(rows)} frames from {meta} (skipped {skipped}){cam_note}")
@@ -189,34 +211,56 @@ def with_cmd_planes(batch: np.ndarray, cmds: np.ndarray) -> np.ndarray:
     return np.concatenate([batch, planes], axis=1)
 
 
+def expand_blob(flat: np.ndarray) -> np.ndarray:
+    """Resolves older blob layouts to the current 2-wide-head layout.
+
+    conv1's command taps slot inside each filter's tap block; the speed
+    output extends the final layer's [w_steer | w_speed | b_steer |
+    b_speed] tail, so the steer column and its bias keep their warm-start
+    values and the zeroed speed row plus a CRUISE_NORM bias make the net
+    command cruise speed until fine-tuning moves the speed head.
+    """
+    n_full = param_count()
+    if flat.size == n_full:
+        return flat
+    out0, k0 = CONV[0][1], CONV[0][2]
+    cmd_taps = out0 * 3 * k0 * k0
+    head_delta = FC[-2] + 1
+    n_cmd1 = n_full - head_delta
+    if flat.size == n_cmd1:
+        base = flat
+    elif flat.size == n_cmd1 - cmd_taps:
+        old_taps = 3 * k0 * k0
+        new_taps = (3 + CMD_PLANES) * k0 * k0
+        old_w = flat[: out0 * old_taps].reshape(out0, old_taps)
+        new_w = np.zeros((out0, new_taps), dtype=np.float32)
+        new_w[:, :old_taps] = old_w
+        base = np.concatenate([new_w.ravel(), flat[out0 * old_taps:]])
+    else:
+        sys.exit(f"error: blob has {flat.size} floats, expected {n_full} / "
+                 f"{n_cmd1} / {n_cmd1 - cmd_taps} (layout mismatch?)")
+    return np.concatenate([base[:-1].astype(np.float32),
+                           np.zeros(FC[-2], dtype=np.float32),
+                           np.array([base[-1], CRUISE_NORM], dtype=np.float32)])
+
+
 def load_flat(model: nn.Module, path: str) -> None:
     """Loads the exported flat blob into `model` (inverse of export_flat).
 
-    A legacy 3-channel blob (no command planes) is accepted for warm
-    starts: conv1's command-channel weights are zero-padded, which makes
-    the loaded model behave exactly like the pure-image net until
-    fine-tuning moves those weights.
+    Older layouts (pre-command 3-channel conv1, pre-speed 1-wide head)
+    are expanded first - see expand_blob.
     """
-    flat = np.fromfile(path, dtype="<f4")
-    legacy_conv1 = CONV[0][1] * 3 * CONV[0][2] * CONV[0][2]
-    is_legacy = flat.size == param_count() - (CONV[0][1] * CMD_PLANES * CONV[0][2] * CONV[0][2])
+    flat = expand_blob(np.fromfile(path, dtype="<f4"))
     convs = [m for m in model[0] if isinstance(m, nn.Conv2d)]
     fcs = [m for m in model[1] if isinstance(m, nn.Linear)]
     offset = 0
     with torch.no_grad():
-        for li, layer in enumerate(convs + fcs):
-            if is_legacy and li == 0:
-                w = np.zeros(layer.weight.shape, dtype=np.float32)
-                w[:, :IN_C] = flat[offset:offset + legacy_conv1].reshape(
-                    layer.weight.shape[0], IN_C, *layer.weight.shape[2:])
-                offset += legacy_conv1
-                layer.weight.copy_(torch.from_numpy(w))
-            else:
-                n = layer.weight.numel()
-                layer.weight.copy_(
-                    torch.from_numpy(flat[offset:offset + n].reshape(layer.weight.shape)
-                                     .astype(np.float32)))
-                offset += n
+        for layer in convs + fcs:
+            n = layer.weight.numel()
+            layer.weight.copy_(
+                torch.from_numpy(flat[offset:offset + n].reshape(layer.weight.shape)
+                                 .astype(np.float32)))
+            offset += n
             layer.bias.copy_(
                 torch.from_numpy(flat[offset:offset + layer.bias.numel()]
                                  .reshape(layer.bias.shape).astype(np.float32)))
@@ -311,22 +355,35 @@ def main() -> None:
         print(f"steer-balance: {len(curve)} curve + {keep}/{len(straight)} straight "
               f"kept -> curve fraction {len(curve) / len(train_rows):.2f} "
               f"(target {args.steer_balance:.2f})")
-    ys_all = np.array([y for _, y, _ in rows + val_rows], dtype=np.float32)
+    ys_all = np.array([r[1] for r in rows + val_rows], dtype=np.float32)
     print(f"angles: mean={ys_all.mean():+.4f} std={ys_all.std():.4f} "
           f"min={ys_all.min():+.4f} max={ys_all.max():+.4f}")
-    n_cmd = sum(1 for _, _, c in rows + val_rows if c)
+    sp_all = np.array([np.nan if r[3] is None else r[3] for r in rows + val_rows],
+                      dtype=np.float32)
+    sp_fin = sp_all[np.isfinite(sp_all)]
+    if sp_fin.size:
+        print(f"speeds: n={sp_fin.size}/{sp_all.size} mean={sp_fin.mean():.2f} "
+              f"std={sp_fin.std():.2f} min={sp_fin.min():.2f} max={sp_fin.max():.2f} m/s "
+              f"(stopped <0.5 m/s: {(sp_fin < 0.5).sum()})")
+    else:
+        print("speeds: none labeled - the speed head keeps its warm-start cruise")
+    n_cmd = sum(1 for r in rows + val_rows if r[2])
     print(f"commands: {n_cmd} turn-labeled frames "
           f"({100.0 * n_cmd / max(1, len(rows) + len(val_rows)):.1f}%)")
 
-    frames_all = np.stack([load_rgb(p) for p, _, _ in train_rows])
-    ys_all = np.array([y for _, y, _ in train_rows], dtype=np.float32)
-    cs_all = np.array([c for _, _, c in train_rows], dtype=np.int64)
-    frames, ys, cs = (frames_all[::args.stride], ys_all[::args.stride],
-                      cs_all[::args.stride])
+    frames_all = np.stack([load_rgb(r[0]) for r in train_rows])
+    ys_all = np.array([r[1] for r in train_rows], dtype=np.float32)
+    cs_all = np.array([r[2] for r in train_rows], dtype=np.int64)
+    vs_all = np.array([np.nan if r[3] is None else r[3] / SPEED_SCALE
+                       for r in train_rows], dtype=np.float32)
+    frames, ys, cs, vs = (frames_all[::args.stride], ys_all[::args.stride],
+                          cs_all[::args.stride], vs_all[::args.stride])
     del frames_all
-    val_frames = np.stack([load_rgb(p) for p, _, _ in val_rows])
-    val_ys = np.array([y for _, y, _ in val_rows], dtype=np.float32)
-    val_cs = np.array([c for _, _, c in val_rows], dtype=np.int64)
+    val_frames = np.stack([load_rgb(r[0]) for r in val_rows])
+    val_ys = np.array([r[1] for r in val_rows], dtype=np.float32)
+    val_cs = np.array([r[2] for r in val_rows], dtype=np.int64)
+    val_vs = np.array([np.nan if r[3] is None else r[3] / SPEED_SCALE
+                       for r in val_rows], dtype=np.float32)
     split = len(frames)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"device: {device}, train={len(train_rows)}, val={len(val_rows)}")
@@ -338,9 +395,9 @@ def main() -> None:
     opt = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.wd)
     rng = np.random.default_rng(42)
     aug_rng = np.random.default_rng(43)
-    best = {"mae": float("inf"), "epoch": 0, "state": None}
+    best = {"score": float("inf"), "epoch": 0, "state": None}
 
-    def validate() -> float:
+    def validate() -> tuple[float, float]:
         model.eval()
         preds = []
         with torch.no_grad():
@@ -348,12 +405,17 @@ def main() -> None:
                 batch = np.stack([to_yuv(f) for f in val_frames[start:start + args.batch]])
                 xb = torch.from_numpy(
                     with_cmd_planes(batch, val_cs[start:start + args.batch])).to(device)
-                preds.append(model(xb).squeeze(1).cpu())
-        p = torch.cat(preds).numpy()
-        corr = float(np.corrcoef(p, val_ys)[0, 1]) if len(p) > 2 else 0.0
-        print(f"    [val] mae={np.abs(p - val_ys).mean():.4f} corr={corr:+.3f} "
-              f"pred_std={p.std():.3f} y_std={val_ys.std():.3f}")
-        return float(np.abs(p - val_ys).mean())
+                preds.append(model(xb).cpu())
+        p = torch.cat(preds).numpy()  # (N, 2): steer, speed/SPEED_SCALE
+        corr = float(np.corrcoef(p[:, 0], val_ys)[0, 1]) if len(p) > 2 else 0.0
+        steer_mae = float(np.abs(p[:, 0] - val_ys).mean())
+        mask = np.isfinite(val_vs)
+        speed_mae = (float(np.abs(p[:, 1][mask] - val_vs[mask]).mean()) * SPEED_SCALE
+                     if mask.any() else float("nan"))
+        print(f"    [val] steer mae={steer_mae:.4f} corr={corr:+.3f} "
+              f"pred_std={p[:, 0].std():.3f} y_std={val_ys.std():.3f} | speed "
+              f"mae={speed_mae:.2f} m/s (n={int(mask.sum())})")
+        return steer_mae, speed_mae
 
     for epoch in range(1, args.epochs + 1):
         model.train()
@@ -361,11 +423,12 @@ def main() -> None:
         losses = []
         for start in range(0, len(order), args.batch):
             idx = order[start:start + args.batch]
-            batch, targets, cmds = [], [], []
+            batch, targets, cmds, targets_v = [], [], [], []
             for i in idx:
                 img, sign = augment(frames[i], aug_rng)
                 batch.append(to_yuv(img))
                 targets.append(ys[i] * sign)
+                targets_v.append(vs[i])  # nan where unlabeled; masked below
                 cmd = cs[i]
                 if sign < 0 and cmd in (1, 2):
                     cmd = 3 - cmd  # a flipped turn scene demonstrates the opposite turn
@@ -373,22 +436,32 @@ def main() -> None:
             xb = torch.from_numpy(
                 with_cmd_planes(np.stack(batch), np.array(cmds, dtype=np.int64))).to(device)
             yb = torch.from_numpy(np.array(targets, dtype=np.float32)).to(device)
-            loss = nn.functional.mse_loss(model(xb).squeeze(1), yb)
+            vb = torch.from_numpy(np.array(targets_v, dtype=np.float32)).to(device)
+            pred = model(xb)
+            finite = torch.isfinite(vb)
+            # NaN-safe masking: replace the speed error at unlabeled rows
+            # with 0 before the mean (nan*0 would stay nan).
+            speed_err = torch.where(finite, (pred[:, 1] - vb).pow(2),
+                                    torch.zeros_like(vb))
+            loss = (pred[:, 0] - yb).pow(2).mean() + speed_err.mean()
             opt.zero_grad()
             loss.backward()
             opt.step()
             losses.append(loss.detach().item())
-        val_mae = validate()
-        if val_mae < best["mae"]:
-            best = {"mae": val_mae, "epoch": epoch,
+        steer_mae, speed_mae = validate()
+        score = steer_mae + (0.0 if math.isnan(speed_mae) else speed_mae / SPEED_SCALE)
+        if score < best["score"]:
+            best = {"score": score, "epoch": epoch,
                     "state": {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}}
         if epoch % 5 == 0 or epoch == 1 or epoch == args.epochs:
-            print(f"epoch {epoch:3d}  train_mse={np.mean(losses):.5f}  val_mae={val_mae:.4f}")
+            print(f"epoch {epoch:3d}  train_mse={np.mean(losses):.5f}  "
+                  f"val_steer={steer_mae:.4f}  val_speed={speed_mae:.2f}")
 
     if args.export_last:
         print("export-last: exporting the final epoch checkpoint")
     else:
-        print(f"best val_mae={best['mae']:.4f} at epoch {best['epoch']}; exporting that checkpoint")
+        print(f"best val score={best['score']:.4f} at epoch {best['epoch']}; "
+              "exporting that checkpoint")
         model.load_state_dict(best["state"])
     export_flat(model, args.out)
 
