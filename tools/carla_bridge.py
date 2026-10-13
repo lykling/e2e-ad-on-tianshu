@@ -16,10 +16,18 @@
 """CARLA bridge: the Python half of the M3 closed loop.
 
 Relays RGB camera frames from CARLA to the tianshu flow over TCP and
-applies the returned steering to the ego vehicle. Protocol v0 (little
-endian): bridge -> flow [u32 length][RGB bytes], flow -> bridge [f32
-steer]. The loop is lockstep: one frame per synchronous tick, the next
-tick waits for the steer reply (2s timeout holds last steer).
+applies the returned steering + desired speed to the ego vehicle.
+Protocol: bridge -> flow [u32 length][u8 cmd][RGB bytes] (v1 downlink,
+len counts the RGB payload only), flow -> bridge [f32 steer][f32 v_des]
+(v2 uplink). The loop is lockstep: one frame per synchronous tick, the
+next tick waits for the reply (2s timeout holds the last steer and
+v_des).
+
+Longitudinal control (Phase S): a P controller tracks v_des - throttle
+when below target, brake when above; a full-stop hold engages when both
+v_des and the measured speed sit near zero. --throttle caps the throttle
+authority, --vmax clamps v_des so the demo stays inside the steering
+envelope the weights were validated on.
 
 Run against a headless server started with:
     ./CarlaUE4.sh -RenderOffScreen -nosound
@@ -58,7 +66,15 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=2000, help="CARLA server port")
     ap.add_argument("--bridge-port", type=int, default=24567)
     ap.add_argument("--duration", type=float, default=30.0)
-    ap.add_argument("--throttle", type=float, default=0.25)
+    ap.add_argument("--throttle", type=float, default=0.25,
+                    help="max throttle the P controller may command")
+    ap.add_argument("--vmax", type=float, default=6.0,
+                    help="v_des clamp [m/s]; keeps the demo inside the speed "
+                         "envelope the steering weights were validated on")
+    ap.add_argument("--thr-kp", type=float, default=0.15,
+                    help="throttle gain per m/s of (v_des - v)")
+    ap.add_argument("--brake-kp", type=float, default=0.25,
+                    help="brake gain per m/s of (v - v_des)")
     ap.add_argument("--sync", action="store_true",
                     help="synchronous mode (deterministic acceptance runs); default is "
                          "asynchronous, where the world runs realtime-smooth in the "
@@ -125,6 +141,10 @@ def main() -> None:
     ticks = sent = timeouts = 0
     steer = 0.0
     steer_raw = 0.0  # undamped network output, telemetry only
+    v_des = 0.0  # held until the first reply; 0 = standstill until then
+    v_des_list = []
+    throttle_cmd = 0.0
+    brake_cmd = 0.0
     speeds = []
     record_dir = args.record
     chase_dir = args.record_chase
@@ -260,11 +280,14 @@ def main() -> None:
                 break
             reply = None
             try:
-                reply = recv_exact(conn, 4)
+                reply = recv_exact(conn, 8)
             except socket.timeout:
                 timeouts += 1
             if reply is not None:
-                steer_raw = max(-1.0, min(1.0, struct.unpack("<f", reply)[0] / max_steer_rad))
+                # Protocol v2 uplink: [f32 steer][f32 v_des].
+                steer_raw, v_des = struct.unpack("<ff", reply)
+                steer_raw = max(-1.0, min(1.0, steer_raw / max_steer_rad))
+                v_des = max(0.0, min(args.vmax, v_des))
                 # Damping knobs (default off: alpha=1, rate=0): EMA plus an
                 # optional rate limit, in normalized steer units despite
                 # --steer-rate being given in rad. Counters overcorrection
@@ -274,9 +297,18 @@ def main() -> None:
                     rate_norm = args.steer_rate / max_steer_rad
                     cmd = max(steer - rate_norm, min(steer + rate_norm, cmd))
                 steer = cmd
-            vehicle.apply_control(carla.VehicleControl(throttle=args.throttle, steer=steer))
             v = vehicle.get_velocity()
-            speeds.append(3.6 * (v.x**2 + v.y**2 + v.z**2) ** 0.5)
+            v_ms = (v.x**2 + v.y**2 + v.z**2) ** 0.5
+            v_des_list.append(v_des)
+            err = v_des - v_ms
+            if v_des < 0.3 and v_ms < 0.3:
+                throttle_cmd, brake_cmd = 0.0, 1.0  # hold a full stop
+            else:
+                throttle_cmd = max(0.0, min(args.throttle, err * args.thr_kp))
+                brake_cmd = max(0.0, min(1.0, -err * args.brake_kp))
+            vehicle.apply_control(carla.VehicleControl(throttle=throttle_cmd,
+                                                       brake=brake_cmd, steer=steer))
+            speeds.append(3.6 * v_ms)
             # Chase the ego with the spectator so a windowed server shows
             # the loop without manual camera flying.
             tr = vehicle.get_transform()
@@ -294,6 +326,7 @@ def main() -> None:
                 off = ((tr.x - ctr.location.x) * right.x
                        + (tr.y - ctr.location.y) * right.y)
                 print(f"bridge: tick={ticks} speed={speeds[-1]:5.1f} km/h "
+                      f"v_des={v_des:4.1f} thr={throttle_cmd:.2f} brk={brake_cmd:.2f} "
                       f"steer={steer:+.3f} raw={steer_raw:+.3f} cmd={nav_cmd} "
                       f"pos=({tr.x:6.1f},{tr.y:6.1f}) off={off:+.2f} "
                       f"j={int(wp.is_junction)} timeouts={timeouts}")
@@ -314,6 +347,12 @@ def main() -> None:
         srv.close()
 
     avg = sum(speeds) / len(speeds) if speeds else 0.0
+    if v_des_list:
+        arr = np.array(v_des_list)
+        stopped = sum(1 for s in speeds if s < 1.0)
+        print(f"bridge: v_des avg={arr.mean():.2f} std={arr.std():.2f} "
+              f"min={arr.min():.2f} max={arr.max():.2f} m/s | "
+              f"ticks under 1 km/h: {stopped}")
     print(f"bridge: done ticks={ticks} frames_sent={sent} steer_timeouts={timeouts} "
           f"avg_speed={avg:.1f} km/h")
     print("bridge: PASS" if sent >= 50 and timeouts < sent * 0.1 else "bridge: FAIL")

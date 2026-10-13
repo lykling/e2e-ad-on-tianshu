@@ -29,7 +29,7 @@ using StageSink = std::function<void(const char*, const std::vector<float>&)>;
 
 float elu(float v) { return v > 0.0F ? v : std::expm1(v); }
 
-float forward_staged(const DriveTensor& in, const std::vector<float>& w, const StageSink& sink) {
+DriveOut forward_staged(const DriveTensor& in, const std::vector<float>& w, const StageSink& sink) {
   // Input assembly: 3 YUV planes + 3 one-hot command planes. Legacy
   // 3-channel blobs carry zeroed command weights, so the planes are
   // inert there and the pass degrades to the pure-image net.
@@ -115,7 +115,7 @@ float forward_staged(const DriveTensor& in, const std::vector<float>& w, const S
       sink(name, cur);
     }
   }
-  return cur[0];
+  return DriveOut{.steer = cur[0], .v_des = cur[1] * kSpeedScale};
 }
 
 }  // namespace
@@ -136,10 +136,15 @@ std::size_t PilotNet::param_count() {
   return total;
 }
 
+std::size_t PilotNet::cmd_param_count() {
+  // 1-wide head: one fewer output row (10 weights) and one fewer bias.
+  return param_count() - (static_cast<std::size_t>(kFcSpec[sizeof(kFcSpec) / sizeof(kFcSpec[0]) - 2]) + 1);
+}
+
 std::size_t PilotNet::legacy_param_count() {
   const std::size_t cmd_taps = static_cast<std::size_t>(kConvSpec[0].out_c) * 3 *
                                static_cast<std::size_t>(kConvSpec[0].k) * kConvSpec[0].k;
-  return param_count() - cmd_taps;
+  return cmd_param_count() - cmd_taps;
 }
 
 bool PilotNet::load(const std::string& path) {
@@ -149,13 +154,15 @@ bool PilotNet::load(const std::string& path) {
   }
   const std::streamsize bytes = file.tellg();
   const std::size_t want = param_count() * sizeof(float);
+  const std::size_t cmd1 = cmd_param_count() * sizeof(float);
   const std::size_t legacy = legacy_param_count() * sizeof(float);
   if (bytes < 0 || (static_cast<std::size_t>(bytes) != want &&
+                    static_cast<std::size_t>(bytes) != cmd1 &&
                     static_cast<std::size_t>(bytes) != legacy)) {
     static_cast<void>(std::fprintf(stderr,
                                     "pilotnet: '%s' is %zd bytes, expected %zu "
-                                    "(or legacy %zu; layout mismatch with the layer table?)\n",
-                                    path.c_str(), static_cast<long>(bytes), want, legacy));
+                                    "(or cmd1 %zu / legacy %zu; layout mismatch?)\n",
+                                    path.c_str(), static_cast<long>(bytes), want, cmd1, legacy));
     return false;
   }
   file.seekg(0, std::ios::beg);
@@ -166,26 +173,42 @@ bool PilotNet::load(const std::string& path) {
     ready_ = static_cast<bool>(file);
     return ready_;
   }
-  // Legacy 3-channel blob: zero-pad conv1's command taps per filter (the
-  // remaining layers share offsets after the conv1 block).
+  // Older layouts expand to the current one in two prefix-compatible
+  // steps: (1) a legacy 3-channel blob zero-pads conv1's command taps
+  // per filter; (2) a 1-wide head appends 10 zero speed weights plus a
+  // cruise bias, so steer-only blobs keep driving at kCruiseNorm speed.
   std::vector<float> old(static_cast<std::size_t>(bytes) / sizeof(float));
   file.read(reinterpret_cast<char*>(old.data()), bytes);  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
   if (!file) {
     return false;
   }
-  w_.assign(param_count(), 0.0F);
-  constexpr int out0 = 24;   // kConvSpec[0].out_c
-  constexpr int k0 = 5;      // kConvSpec[0].k
-  constexpr std::size_t old_taps = 3 * static_cast<std::size_t>(k0) * k0;
-  constexpr std::size_t new_taps = 6 * static_cast<std::size_t>(k0) * k0;
-  for (int oc = 0; oc < out0; ++oc) {
-    std::copy_n(old.begin() + static_cast<std::size_t>(oc) * old_taps, old_taps,
-                w_.begin() + static_cast<std::size_t>(oc) * new_taps);
+  if (static_cast<std::size_t>(bytes) == legacy) {
+    std::vector<float> cmd_blob(cmd_param_count());
+    constexpr int out0 = 24;   // kConvSpec[0].out_c
+    constexpr int k0 = 5;      // kConvSpec[0].k
+    constexpr std::size_t old_taps = 3 * static_cast<std::size_t>(k0) * k0;
+    constexpr std::size_t new_taps = 6 * static_cast<std::size_t>(k0) * k0;
+    std::size_t copied = 0;
+    for (int oc = 0; oc < out0; ++oc) {
+      std::copy_n(old.begin() + static_cast<std::ptrdiff_t>(copied), old_taps,
+                  cmd_blob.begin() + static_cast<std::ptrdiff_t>(
+                                         static_cast<std::size_t>(oc) * new_taps));
+      copied += old_taps;
+    }
+    std::copy_n(old.begin() + static_cast<std::ptrdiff_t>(copied),
+                old.size() - copied,
+                cmd_blob.begin() + static_cast<std::ptrdiff_t>(out0 * new_taps));
+    old = std::move(cmd_blob);
   }
-  const std::size_t old_off = out0 * old_taps;   // biases, then the rest
-  const std::size_t new_off = out0 * new_taps;
-  std::copy_n(old.begin() + static_cast<std::ptrdiff_t>(old_off),
-              old.size() - old_off, w_.begin() + static_cast<std::ptrdiff_t>(new_off));
+  w_.assign(param_count(), 0.0F);
+  // The cmd1 blob shares everything up to the steer weight row; its tail
+  // bias must jump over the newly inserted (zeroed) speed row to keep
+  // the steer path bit-identical, with the cruise bias landing last.
+  const std::size_t n1 = cmd_param_count();
+  constexpr std::size_t speed_row = 10;  // kFcSpec last-but-one width
+  std::copy(old.begin(), old.end() - 1, w_.begin());
+  w_[n1 - 1 + speed_row] = old.back();
+  w_.back() = kCruiseNorm;
   ready_ = true;
   return true;
 }
@@ -195,7 +218,7 @@ void PilotNet::load_zero() {
   ready_ = true;
 }
 
-float PilotNet::forward(const DriveTensor& in) const {
+DriveOut PilotNet::forward(const DriveTensor& in) const {
   return forward_staged(in, w_, nullptr);
 }
 

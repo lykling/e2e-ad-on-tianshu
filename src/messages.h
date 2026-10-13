@@ -55,6 +55,7 @@ struct DriveTensor {
 struct DriveCmd {
   std::uint64_t t;
   float steer;  // predicted steering angle [rad]
+  float v_des;  // predicted desired speed [m/s] (Phase S speed head)
 };
 
 TIANSHU_TRAITS_POD(DriveFrame, "e2e.DriveFrame");

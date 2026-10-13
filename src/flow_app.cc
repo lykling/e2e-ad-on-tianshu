@@ -13,16 +13,17 @@
 // limitations under the License.
 
 // PilotNet drive app on one declarative TIANSHU flow: camera source ->
-// RGB-to-YUV normalization -> PilotNet forward -> steering eval sink,
-// with a per-message SLA and lineage.
+// RGB-to-YUV normalization -> PilotNet forward -> steering + desired
+// speed sink, with a per-message SLA and lineage.
 //
 // Three source modes: synthetic (default; milestone-0 smoke), dataset
 // replay (milestone 1: E2E_DATA_DIR, see data/README.md), and the CARLA
 // closed loop (milestone 3: E2E_CARLA=1 — connects to the Python bridge
 // in tools/carla_bridge.py over TCP; full 640x480 RGB frames flow in,
-// steering values flow back, the bridge applies them to the vehicle).
-// Driving quality in carla mode is not a gate (real-road-trained weights
-// vs simulator domain gap); the acceptance is loop integrity.
+// steering and desired speed flow back, the bridge applies them to the
+// vehicle). Driving quality in carla mode is not a gate (real-road-
+// trained weights vs simulator domain gap); the acceptance is loop
+// integrity.
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -55,8 +56,11 @@ struct EvalStats {
   std::uint64_t frames = 0;
   double sum = 0.0;
   double abs_err_sum = 0.0;  // replay mode: |predicted - recorded| [rad]
+  double v_sum = 0.0;        // v_des mean accumulator [m/s]
   float vmin = 0.0F;
   float vmax = 0.0F;
+  float v_min = 0.0F;
+  float v_max = 0.0F;
   bool seen = false;
   std::string lineage;
 };
@@ -251,20 +255,31 @@ int main() try {
     return out;
   }).with_wcet(std::chrono::milliseconds(2));
 
-  // The end-to-end operator: camera tensor -> steering, one forward pass.
+  // The end-to-end operator: camera tensor -> steering + desired speed,
+  // one forward pass (two-output head, Phase S).
   auto cmd = yuv.map<DriveCmd>([&net](const DriveTensor& in) {
-    return DriveCmd{.t = in.t, .steer = net.forward(in)};
+    const e2e::DriveOut out = net.forward(in);
+    return DriveCmd{.t = in.t, .steer = out.steer, .v_des = out.v_des};
   }).with_wcet(std::chrono::milliseconds(20));
 
   cmd.sink([&stats, &dataset, replay, &link](const DriveCmd& c, const tianshu::core::Lineage& lin) {
     if (link.alive) {
-      const float steer = c.steer;
-      if (!send_all(link.fd, &steer, sizeof(steer))) {
+      // Protocol v2 uplink: [f32 steer][f32 v_des]; the bridge P-controls
+      // throttle/brake to track v_des.
+      const float reply[2] = {c.steer, c.v_des};
+      if (!send_all(link.fd, reply, sizeof(reply))) {
         link.alive = false;
       }
     }
     ++stats.frames;
     stats.sum += static_cast<double>(c.steer);
+    stats.v_sum += static_cast<double>(c.v_des);
+    if (!stats.seen || c.v_des < stats.v_min) {
+      stats.v_min = c.v_des;
+    }
+    if (!stats.seen || c.v_des > stats.v_max) {
+      stats.v_max = c.v_des;
+    }
     if (replay) {
       const std::size_t idx = static_cast<std::size_t>(stats.frames - 1) % dataset.size();
       stats.abs_err_sum += std::fabs(static_cast<double>(c.steer) -
@@ -302,10 +317,13 @@ int main() try {
   }
 
   const double mean = stats.frames == 0 ? 0.0 : stats.sum / static_cast<double>(stats.frames);
+  const double v_mean = stats.frames == 0 ? 0.0 : stats.v_sum / static_cast<double>(stats.frames);
   static_cast<void>(std::printf(  // NOLINT(concurrency-mt-unsafe)
-      "\nframes=%llu  steer mean=%+.4f  min=%+.4f  max=%+.4f [rad]\n",
+      "\nframes=%llu  steer mean=%+.4f  min=%+.4f  max=%+.4f [rad]  "
+      "v_des mean=%.2f  min=%.2f  max=%.2f [m/s]\n",
       static_cast<unsigned long long>(stats.frames), mean,
-      static_cast<double>(stats.vmin), static_cast<double>(stats.vmax)));
+      static_cast<double>(stats.vmin), static_cast<double>(stats.vmax),
+      v_mean, static_cast<double>(stats.v_min), static_cast<double>(stats.v_max)));
   if (replay) {
     const double mae =
         stats.frames == 0 ? 0.0 : stats.abs_err_sum / static_cast<double>(stats.frames);

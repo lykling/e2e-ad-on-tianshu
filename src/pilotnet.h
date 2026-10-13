@@ -40,8 +40,19 @@ struct ConvSpec {
 // legacy 3-channel blob zero-pads per filter into this layout.
 inline constexpr ConvSpec kConvSpec[] = {
     {6, 24, 5, 2}, {24, 36, 5, 2}, {36, 48, 5, 2}, {48, 64, 3, 1}, {64, 64, 3, 1}};
-inline constexpr int kFcSpec[] = {100, 50, 10, 1};
+// Two outputs: [steering rad, speed / kSpeedScale]. Mirrored in
+// tools/train_pilotnet.py and tools/gen_weights.py — keep in sync.
+inline constexpr int kFcSpec[] = {100, 50, 10, 2};
 inline constexpr int kFlat = 1 * 18 * 64;  // conv5 output (1 x 18 x 64)
+// Speed head scale [m/s] and the bias given to warm-started speed
+// outputs (a steer-only blob serves like a fixed cruise).
+inline constexpr float kSpeedScale = 15.0F;
+inline constexpr float kCruiseNorm = 0.35F;
+
+struct DriveOut {
+  float steer;  // predicted steering angle [rad]
+  float v_des;  // predicted desired speed [m/s]
+};
 
 // Weight file layout: one float32 blob, layers in order; per conv layer
 // [out*in*k*k weights (out, in, kh, kw)] then [out biases]; then the FC
@@ -57,12 +68,14 @@ class PilotNet {
 
   [[nodiscard]] bool ready() const { return ready_; }
   [[nodiscard]] static std::size_t param_count();
-  // Blob size of the pre-command (3-channel conv1) layout, accepted by
-  // load() for warm-start weights.
+  // Blob sizes of the older layouts accepted by load() for warm starts:
+  // the pre-speed 1-wide head (254019) and the pre-command 3-channel
+  // conv1 with a 1-wide head (252219).
+  [[nodiscard]] static std::size_t cmd_param_count();
   [[nodiscard]] static std::size_t legacy_param_count();
 
-  // Runs the forward pass and returns the predicted steering [rad].
-  [[nodiscard]] float forward(const DriveTensor& in) const;
+  // Runs the forward pass: steering [rad] + desired speed [m/s].
+  [[nodiscard]] DriveOut forward(const DriveTensor& in) const;
 
   // Debug aid: writes each stage's post-activation output to <dir>/
   // cpp_conv{i}.f32 / cpp_fc{i}.f32 for layer-by-layer diffing against
