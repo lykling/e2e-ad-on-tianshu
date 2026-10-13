@@ -438,10 +438,12 @@ def main() -> None:
             yb = torch.from_numpy(np.array(targets, dtype=np.float32)).to(device)
             vb = torch.from_numpy(np.array(targets_v, dtype=np.float32)).to(device)
             pred = model(xb)
+            # NaN-safe masking: nan_to_num BEFORE the square, because
+            # torch.where's forward can hide a nan input but its backward
+            # still differentiates through it (0 * nan = nan grads).
             finite = torch.isfinite(vb)
-            # NaN-safe masking: replace the speed error at unlabeled rows
-            # with 0 before the mean (nan*0 would stay nan).
-            speed_err = torch.where(finite, (pred[:, 1] - vb).pow(2),
+            speed_err = torch.where(finite,
+                                    (pred[:, 1] - torch.nan_to_num(vb)).pow(2),
                                     torch.zeros_like(vb))
             loss = (pred[:, 0] - yb).pow(2).mean() + speed_err.mean()
             opt.zero_grad()
@@ -450,6 +452,8 @@ def main() -> None:
             losses.append(loss.detach().item())
         steer_mae, speed_mae = validate()
         score = steer_mae + (0.0 if math.isnan(speed_mae) else speed_mae / SPEED_SCALE)
+        if math.isnan(score):
+            score = float("inf")
         if score < best["score"]:
             best = {"score": score, "epoch": epoch,
                     "state": {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}}
