@@ -67,11 +67,21 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=2000, help="CARLA server port")
     ap.add_argument("--bridge-port", type=int, default=24567)
     ap.add_argument("--duration", type=float, default=30.0)
-    ap.add_argument("--throttle", type=float, default=0.25,
+    ap.add_argument("--throttle", type=float, default=0.3,
                     help="max throttle the P controller may command")
-    ap.add_argument("--vmax", type=float, default=6.0,
-                    help="v_des clamp [m/s]; keeps the demo inside the speed "
-                         "envelope the steering weights were validated on")
+    ap.add_argument("--vmax", type=float, default=2.2,
+                    help="v_des clamp [m/s]. Defaults are the closed-loop "
+                         "validated envelope: the steering weights were "
+                         "trained at 5-8 m/s but closed-loop authority is "
+                         "only proven up to ~1.5 m/s actual (14 km/h "
+                         "crashes at the spawn junction; 2.2 commanded "
+                         "tracks to ~1.5 actual through P droop)")
+    ap.add_argument("--vfloor", type=float, default=1.5,
+                    help="progress floor on v_des [m/s] while NOT held by a red "
+                         "light - the imitation corpus barely demonstrates "
+                         "launching from standstill (red-light equilibria "
+                         "dominate v=0 scenes), so the rule shell guarantees "
+                         "forward progress")
     ap.add_argument("--thr-kp", type=float, default=0.15,
                     help="throttle gain per m/s of (v_des - v)")
     ap.add_argument("--brake-kp", type=float, default=0.25,
@@ -144,6 +154,7 @@ def main() -> None:
     steer_raw = 0.0  # undamped network output, telemetry only
     v_des = 0.0  # held until the first reply; 0 = standstill until then
     v_des_list = []
+    v_raw_list = []  # net outputs before the [0, vmax] clamp
     throttle_cmd = 0.0
     brake_cmd = 0.0
     speeds = []
@@ -292,6 +303,7 @@ def main() -> None:
                 # Protocol v2 uplink: [f32 steer][f32 v_des].
                 steer_raw, v_des = struct.unpack("<ff", reply)
                 steer_raw = max(-1.0, min(1.0, steer_raw / max_steer_rad))
+                v_raw_list.append(v_des)  # pre-clamp net output, telemetry
                 v_des = max(0.0, min(args.vmax, v_des))
                 # Damping knobs (default off: alpha=1, rate=0): EMA plus an
                 # optional rate limit, in normalized steer units despite
@@ -303,8 +315,22 @@ def main() -> None:
                     cmd = max(steer - rate_norm, min(steer + rate_norm, cmd))
                 steer = cmd
             v_des_list.append(v_des)
-            err = v_des - v_ms
-            if v_des < 0.3 and v_ms < 0.3:
+            # Rule shell on longitudinal legality: a red/yellow light ahead
+            # of a not-yet-committed car forces a full stop target; without
+            # one, the progress floor keeps the net's standstill equilibria
+            # from deadlocking the demo (launch was never demonstrated).
+            held = False
+            if v_ms < 2.0:
+                try:
+                    held = (vehicle.is_at_traffic_light()
+                            and vehicle.get_traffic_light_state()
+                            in (carla.TrafficLightState.Red,
+                                carla.TrafficLightState.Yellow))
+                except RuntimeError:
+                    pass
+            v_eff = 0.0 if held else max(v_des, args.vfloor)
+            err = v_eff - v_ms
+            if v_eff < 0.3 and v_ms < 0.3:
                 throttle_cmd, brake_cmd = 0.0, 1.0  # hold a full stop
             else:
                 throttle_cmd = max(0.0, min(args.throttle, err * args.thr_kp))
@@ -329,7 +355,8 @@ def main() -> None:
                 off = ((tr.x - ctr.location.x) * right.x
                        + (tr.y - ctr.location.y) * right.y)
                 print(f"bridge: tick={ticks} speed={speeds[-1]:5.1f} km/h "
-                      f"v_des={v_des:4.1f} thr={throttle_cmd:.2f} brk={brake_cmd:.2f} "
+                      f"v_des={v_des:4.1f}/{v_eff:4.1f}{'*' if held else ' '} "
+                      f"thr={throttle_cmd:.2f} brk={brake_cmd:.2f} "
                       f"steer={steer:+.3f} raw={steer_raw:+.3f} cmd={nav_cmd} "
                       f"pos=({tr.x:6.1f},{tr.y:6.1f}) off={off:+.2f} "
                       f"j={int(wp.is_junction)} timeouts={timeouts}")
@@ -352,9 +379,11 @@ def main() -> None:
     avg = sum(speeds) / len(speeds) if speeds else 0.0
     if v_des_list:
         arr = np.array(v_des_list)
+        raw = np.array(v_raw_list) if v_raw_list else arr
         stopped = sum(1 for s in speeds if s < 1.0)
         print(f"bridge: v_des avg={arr.mean():.2f} std={arr.std():.2f} "
-              f"min={arr.min():.2f} max={arr.max():.2f} m/s | "
+              f"min={arr.min():.2f} max={arr.max():.2f} m/s | net raw "
+              f"avg={raw.mean():.2f} std={raw.std():.2f} | "
               f"ticks under 1 km/h: {stopped}")
     print(f"bridge: done ticks={ticks} frames_sent={sent} steer_timeouts={timeouts} "
           f"avg_speed={avg:.1f} km/h")

@@ -393,6 +393,15 @@ def main() -> None:
                          "same camera stream (10 rows = 1 s); teaches decel "
                          "anticipation - approach frames get the upcoming low "
                          "speed as the target (0 = off, raw current speed)")
+    ap.add_argument("--freeze-trunk", action="store_true",
+                    help="train ONLY the last layer's speed row: the steer path "
+                         "stays bit-identical to --init-weights (joint finetune "
+                         "dilutes steer authority - closed-loop turn divergence "
+                         "with offline metrics that looked fine), and the speed "
+                         "row reads the frozen 10-dim features. Nav-command and "
+                         "curve geometry are encoded there, so junction/curve "
+                         "slowdowns remain learnable; light state and lead "
+                         "vehicles are not (the rule shell owns those).")
     args = ap.parse_args()
 
     rows = []
@@ -464,7 +473,20 @@ def main() -> None:
     if args.init_weights:
         load_flat(model, args.init_weights)
         print(f"initialized from {args.init_weights}")
-    opt = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.wd)
+    last_linear = [m for m in model[1] if isinstance(m, nn.Linear)][-1]
+    if args.freeze_trunk:
+        for p in model.parameters():
+            p.requires_grad_(False)
+        last_linear.weight.requires_grad_(True)
+        last_linear.bias.requires_grad_(True)
+        # No weight decay: Adam applies wd to any param with a grad
+        # tensor, and the steer row below always HAS a (zeroed) grad -
+        # wd would silently shrink the frozen steer row.
+        opt = torch.optim.Adam([last_linear.weight, last_linear.bias],
+                               lr=args.lr, weight_decay=0.0)
+        print("freeze-trunk: only the last layer trains; steer row pinned")
+    else:
+        opt = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.wd)
     rng = np.random.default_rng(42)
     aug_rng = np.random.default_rng(43)
     best = {"score": float("inf"), "epoch": 0, "state": None}
@@ -529,6 +551,13 @@ def main() -> None:
             loss = steer_err.sum() / sb.sum().clamp(min=1.0) + speed_err.mean()
             opt.zero_grad()
             loss.backward()
+            if args.freeze_trunk:
+                # Pin the steer row: zero its gradient in place so Adam
+                # sees no step for it (steer stays bit-identical to the
+                # warm-start blob).
+                with torch.no_grad():
+                    last_linear.weight.grad[0].zero_()
+                    last_linear.bias.grad[0].zero_()
             opt.step()
             losses.append(loss.detach().item())
         steer_mae, speed_mae = validate()
