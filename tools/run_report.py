@@ -54,8 +54,12 @@ def main() -> None:
     for line in open(args.log, encoding="utf-8"):
         m = LINE.search(line)
         if m:
-            rows.append({k: (v if k in ("held", "cmd", "j") else float(v))
-                         for k, v in m.groupdict().items()})
+            row = {k: v for k, v in m.groupdict().items()}
+            for k in ("cmd", "j"):
+                row[k] = int(row[k])
+            for k in ("kmh", "raw", "eff", "thr", "brk", "steer", "x", "y", "off"):
+                row[k] = float(row[k])
+            rows.append(row)
     if not rows:
         raise SystemExit("error: no telemetry lines parsed")
 
@@ -72,13 +76,33 @@ def main() -> None:
     under1 = sum(1 for k in kmh if k < 1.0)
     raw = [r["raw"] for r in rows]
 
+    # Lane compliance on non-junction samples only: the waypoint
+    # projection inside junction boxes is unreliable, so |off| there is
+    # reported for information, not judged. A lane is ~3.5 m wide, so
+    # |off| > 2.5 m on a straight means the center of the car sits in
+    # the adjacent (typically oncoming) lane.
+    straight = [r for r in rows if r["j"] == 0]
+    in_junc = [r for r in rows if r["j"] == 1]
+    wrong = [r for r in straight if abs(r["off"]) > 2.5]
+    wrong_eps = sum(1 for a, b in zip(straight, straight[1:])
+                    if abs(b["off"]) > 2.5 and abs(a["off"]) <= 2.5)
+    junc_bad = sum(1 for r in in_junc if abs(r["off"]) > 4.0)
+
     print(f"samples={len(rows)} (every {args.every} ticks)")
     print(f"distance      : {dist:.0f} m")
-    print(f"turns >25deg  : {turns} (sampled)")
+    print(f"turns >25deg  : {turns} (sampled heading changes, NOT junction count)")
     print(f"red-stop eps  : {stop_eps} (shell-held episodes)")
     print(f"decel events  : {decel} (sampled >4 -> <2 km/h)")
     print(f"speed km/h    : min={min(kmh):.1f} mean={sum(kmh)/len(kmh):.1f} "
           f"max={max(kmh):.1f} | samples under 1 km/h: {under1}")
+    print(f"lane compliance (non-junction n={len(straight)}): "
+          f"wrong-side {len(wrong)} samples "
+          f"({100.0 * len(wrong) / max(1, len(straight)):.0f}%), "
+          f"{wrong_eps} episodes | junction |off|>4m: {junc_bad} samples")
+    if wrong:
+        worst = max(straight, key=lambda r: abs(r["off"]))
+        print(f"worst straight off: {worst['off']:+.2f} m at pos "
+              f"({worst['x']:.1f},{worst['y']:.1f})")
     if raw:
         mean = sum(raw) / len(raw)
         std = (sum((v - mean) ** 2 for v in raw) / len(raw)) ** 0.5

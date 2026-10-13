@@ -320,12 +320,19 @@ def main() -> None:
             # one, the progress floor keeps the net's standstill equilibria
             # from deadlocking the demo (launch was never demonstrated).
             held = False
-            if v_ms < 2.0:
+            if v_ms < 4.0:
+                # Yellow holds up to 4 m/s (a yellow caught mid-approach
+                # must still stop; the old 2 m/s gate let crawlers slip
+                # through on yellow), red keeps the strict near-stop gate.
+                strict = 2.0 if (vehicle.is_at_traffic_light()
+                                 and vehicle.get_traffic_light_state()
+                                 == carla.TrafficLightState.Red) else 4.0
                 try:
                     held = (vehicle.is_at_traffic_light()
                             and vehicle.get_traffic_light_state()
                             in (carla.TrafficLightState.Red,
-                                carla.TrafficLightState.Yellow))
+                                carla.TrafficLightState.Yellow)
+                            and v_ms < strict)
                 except RuntimeError:
                     pass
             v_eff = 0.0 if held else max(v_des, args.vfloor)
