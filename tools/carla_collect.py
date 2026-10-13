@@ -45,7 +45,14 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=2000)
     ap.add_argument("--out", default="data/carla_sim/Town10HD")
     ap.add_argument("--minutes", type=float, default=10.0, help="sim minutes to collect")
-    ap.add_argument("--speed-floor", type=float, default=1.5, help="m/s; slower frames skipped")
+    ap.add_argument("--speed-floor", type=float, default=1.5,
+                    help="m/s; slower frames are treated as standstill (see "
+                         "--min-move: red-light stops ARE recorded once the "
+                         "ego has moved, at 2 Hz; use 0.2 to keep them)")
+    ap.add_argument("--min-move", type=float, default=5.0,
+                    help="m of travel since spawn before standstill frames "
+                         "are recorded (spawn-standstill carries no signal; "
+                         "red-light and follow stops do)")
     ap.add_argument("--rotate-every", type=float, default=0.0,
                     help="seconds between in-run spawn teleports (default off: teleporting "
                          "strands the autopilot; use short bursts at different "
@@ -65,6 +72,10 @@ def main() -> None:
     ap.add_argument("--image-ext", default="jpg", choices=("jpg", "png"),
                     help="server-side frame encoder (jpg: smaller and cheaper "
                          "to encode than png)")
+    ap.add_argument("--npc", type=int, default=0,
+                    help="background traffic vehicles (autopilot, lights "
+                         "respected); gives the ego follow-and-stop events "
+                         "to imitate")
     args = ap.parse_args()
 
     center_dir = os.path.join(args.out, "center")
@@ -145,9 +156,33 @@ def main() -> None:
     if spawn_ego() is None:
         sys.exit("collect: no free spawn point")
 
+    # Background traffic: same TM, autopilot, lights on by default. Far
+    # spawn points only - a nearby NPC blocks the ego's birth lane.
+    # Blueprint ids shift across CARLA versions, so the pool is whatever
+    # four-wheel vehicles the library actually offers.
+    npcs = []
+    if args.npc > 0:
+        ego_loc = vehicle.get_location()
+        car_bps = [bp for bp in bps.filter("vehicle.*")
+                   if int(bp.get_attribute("number_of_wheels")) == 4]
+        for i, sp in enumerate(spawn_points):
+            if len(npcs) >= args.npc:
+                break
+            if sp.location.distance(ego_loc) < 40.0:
+                continue
+            npc = world.try_spawn_actor(car_bps[(i * 7) % len(car_bps)], sp)
+            if npc is not None:
+                npc.set_autopilot(True)
+                npcs.append(npc)
+        print(f"collect: {len(npcs)}/{args.npc} npc vehicles spawned, "
+              f"{len(world.get_actors().filter('traffic.traffic_light*'))} traffic lights")
+
     max_steer_rad = math.radians(vehicle.get_physics_control().wheels[0].max_steer_angle)
     total_ticks = int(args.minutes * 60 * 10)
     kept = skipped_slow = respawns = stalled = 0
+    standstill = at_light_ticks = 0
+    travel = 0.0
+    last_loc = vehicle.get_location()
     t0 = time.time()
     # Pace to realtime: the server-side PNG encoder cannot keep up with
     # unbounded sync ticking (save_to_disk backpressure stalls the sensor
@@ -173,17 +208,36 @@ def main() -> None:
                 if spawn_ego() is None:
                     print("collect: no free spawn point, stopping")
                     break
+                travel = 0.0
+                last_loc = vehicle.get_location()
                 continue
+            loc = vehicle.get_location()
+            travel += loc.distance(last_loc)
+            last_loc = loc
             if speed < args.speed_floor:
-                skipped_slow += 1
-                stalled += 1
-                if stalled > 90:  # ~9s stuck: this spawn is a dead spot for
-                    # the autopilot - end the burst, the next one starts
-                    # from a different offset (diversity by construction)
-                    print(f"collect: ego stalled at tick {tick}, ending burst early")
-                    break
-                continue
-            stalled = 0
+                at_light = vehicle.is_at_traffic_light()
+                if at_light:
+                    at_light_ticks += 1
+                if at_light or travel >= args.min_move:
+                    # A red light or a follow-stop after real driving is the
+                    # very signal Phase S imitates: keep standing frames,
+                    # subsampled to 2 Hz (near-duplicates at 10 Hz otherwise).
+                    stalled = 0
+                    standstill += 1
+                    if standstill % 5 != 0:
+                        continue
+                else:
+                    skipped_slow += 1
+                    stalled += 1
+                    if stalled > 90:  # ~9s stuck: this spawn is a dead spot for
+                        # the autopilot - end the burst, the next one starts
+                        # from a different offset (diversity by construction)
+                        print(f"collect: ego stalled at tick {tick}, ending burst early")
+                        break
+                    continue
+            else:
+                stalled = 0
+                standstill = 0
             try:
                 img = frames.get(timeout=0.5)
             except queue.Empty:
@@ -206,7 +260,6 @@ def main() -> None:
                     label += args.lr_offset_rad
                 elif cname == "right":
                     label -= args.lr_offset_rad
-                loc = vehicle.get_location()
                 csv.write(f"{(args.tick_offset + tick) * 100},{name},{cname},"
                           f"{label:.6f},{loc.x:.2f},{loc.y:.2f},{speed:.2f}\n")
             kept += 1
@@ -214,10 +267,15 @@ def main() -> None:
                 csv.flush()
                 print(f"collect: tick {tick}/{total_ticks} kept={kept} "
                       f"speed={speed * 3.6:.0f} km/h wall={time.time()-t0:.0f}s "
-                      f"respawns={respawns}")
+                      f"respawns={respawns} lights={at_light_ticks}")
 
-    print(f"collect: done kept={kept} skipped_slow={skipped_slow} respawns={respawns}")
+    print(f"collect: done kept={kept} skipped_slow={skipped_slow} respawns={respawns} "
+          f"at_light_ticks={at_light_ticks}")
 
+    # Teardown order matters: the traffic manager's client thread keeps
+    # commanding registered vehicles, so autopilot must be off (and the
+    # TM out of sync mode) before any destroy, or the TM races a
+    # destroyed actor and aborts the client process.
     for cam in cameras:
         try:
             cam.stop()
@@ -225,11 +283,21 @@ def main() -> None:
         except RuntimeError:
             pass
     try:
+        tm.set_synchronous_mode(False)
+    except RuntimeError:
+        pass
+    for npc in npcs:
+        try:
+            npc.set_autopilot(False)
+            npc.destroy()
+        except RuntimeError:
+            pass
+    try:
         if vehicle is not None:
+            vehicle.set_autopilot(False)
             vehicle.destroy()
     except RuntimeError:
         pass
-    tm.set_synchronous_mode(False)
     settings.synchronous_mode = False
     world.apply_settings(settings)
 
