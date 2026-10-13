@@ -42,9 +42,15 @@ IN_H, IN_W, IN_C = 66, 200, 3
 # visually on Ch2_001 + HMB_2). Frames shorter than the band pass through
 # uncropped (e.g. the synthetic fixture).
 CROP_TOP, CROP_BOT = 140, 40
-CONV = [(3, 24, 5, 2), (24, 36, 5, 2), (36, 48, 5, 2), (48, 64, 3, 1), (64, 64, 3, 1)]
+# The first conv sees YUV plus 3 one-hot command planes (0 straight,
+# 1 left, 2 right): CILR-style conditional imitation via input-channel
+# injection. Legacy 3-channel blobs warm-start with zeroed command
+# channels - the net starts as a pure image net and learns to use the
+# command during fine-tuning.
+CONV = [(6, 24, 5, 2), (24, 36, 5, 2), (36, 48, 5, 2), (48, 64, 3, 1), (64, 64, 3, 1)]
 FC = [100, 50, 10, 1]
 FLAT = 1152
+CMD_PLANES = 3
 
 CSV_PRIORITY = ("steering.csv", "interpolated.csv", "final_example.csv")
 STEER_ALIASES = ("steering_angle", "angle", "steering")
@@ -99,6 +105,7 @@ def load_rows(seg: str):
         ic_steer = col_index(header, STEER_ALIASES)
         ic_frame = col_index(header, FRAME_ALIASES)
         ic_cam = col_index(header, ("camera",))
+        ic_cmd = col_index(header, ("command",))
         if ic_steer < 0 or ic_frame < 0:
             sys.exit(f"error: {meta} lacks steering/frame columns")
         rows, skipped, per_cam = [], 0, {}
@@ -109,11 +116,14 @@ def load_rows(seg: str):
             camera = "center"
             if ic_cam >= 0 and len(cells) > ic_cam and cells[ic_cam].strip():
                 camera = cells[ic_cam].strip()
+            cmd = 0
+            if ic_cmd >= 0 and len(cells) > ic_cmd and cells[ic_cmd].strip():
+                cmd = int(cells[ic_cmd])
             path = resolve_frame(seg, cells[ic_frame].strip(), camera)
             if not path:
                 skipped += 1
                 continue
-            rows.append((path, float(cells[ic_steer])))
+            rows.append((path, float(cells[ic_steer]), cmd))
             per_cam[camera] = per_cam.get(camera, 0) + 1
     cam_note = f" per_cam={per_cam}" if len(per_cam) > 1 else ""
     print(f"dataset: {len(rows)} frames from {meta} (skipped {skipped}){cam_note}")
@@ -172,19 +182,41 @@ def build_model() -> nn.Module:
     return model
 
 
+def with_cmd_planes(batch: np.ndarray, cmds: np.ndarray) -> np.ndarray:
+    """(N,3,H,W) YUV + one-hot commands -> (N,6,H,W) model input."""
+    planes = np.zeros((len(batch), CMD_PLANES) + batch.shape[2:], dtype=np.float32)
+    planes[np.arange(len(batch)), cmds] = 1.0
+    return np.concatenate([batch, planes], axis=1)
+
+
 def load_flat(model: nn.Module, path: str) -> None:
-    """Loads the exported flat blob into `model` (inverse of export_flat)."""
+    """Loads the exported flat blob into `model` (inverse of export_flat).
+
+    A legacy 3-channel blob (no command planes) is accepted for warm
+    starts: conv1's command-channel weights are zero-padded, which makes
+    the loaded model behave exactly like the pure-image net until
+    fine-tuning moves those weights.
+    """
     flat = np.fromfile(path, dtype="<f4")
-    layers = [m for m in model[0] if isinstance(m, nn.Conv2d)]
-    layers += [m for m in model[1] if isinstance(m, nn.Linear)]
+    legacy_conv1 = CONV[0][1] * 3 * CONV[0][2] * CONV[0][2]
+    is_legacy = flat.size == param_count() - (CONV[0][1] * CMD_PLANES * CONV[0][2] * CONV[0][2])
+    convs = [m for m in model[0] if isinstance(m, nn.Conv2d)]
+    fcs = [m for m in model[1] if isinstance(m, nn.Linear)]
     offset = 0
     with torch.no_grad():
-        for layer in layers:
-            n = layer.weight.numel()
-            layer.weight.copy_(
-                torch.from_numpy(flat[offset:offset + n].reshape(layer.weight.shape)
-                                 .astype(np.float32)))
-            offset += n
+        for li, layer in enumerate(convs + fcs):
+            if is_legacy and li == 0:
+                w = np.zeros(layer.weight.shape, dtype=np.float32)
+                w[:, :IN_C] = flat[offset:offset + legacy_conv1].reshape(
+                    layer.weight.shape[0], IN_C, *layer.weight.shape[2:])
+                offset += legacy_conv1
+                layer.weight.copy_(torch.from_numpy(w))
+            else:
+                n = layer.weight.numel()
+                layer.weight.copy_(
+                    torch.from_numpy(flat[offset:offset + n].reshape(layer.weight.shape)
+                                     .astype(np.float32)))
+                offset += n
             layer.bias.copy_(
                 torch.from_numpy(flat[offset:offset + layer.bias.numel()]
                                  .reshape(layer.bias.shape).astype(np.float32)))
@@ -221,7 +253,7 @@ def export_flat(model: nn.Module, path: str) -> None:
                 torch.from_numpy(flat[offset:offset + layer.bias.numel()]
                                  .reshape(layer.bias.shape).astype(np.float32)))
             offset += layer.bias.numel()
-    probe = torch.randn(8, IN_C, IN_H, IN_W)
+    probe = torch.randn(8, IN_C + CMD_PLANES, IN_H, IN_W)
     diff = float((model(probe) - fresh(probe)).abs().max())
     print(f"export self-check max|Δ| = {diff:.2e}")
     assert diff < 1e-5, diff
@@ -279,16 +311,22 @@ def main() -> None:
         print(f"steer-balance: {len(curve)} curve + {keep}/{len(straight)} straight "
               f"kept -> curve fraction {len(curve) / len(train_rows):.2f} "
               f"(target {args.steer_balance:.2f})")
-    ys_all = np.array([y for _, y in rows + val_rows], dtype=np.float32)
+    ys_all = np.array([y for _, y, _ in rows + val_rows], dtype=np.float32)
     print(f"angles: mean={ys_all.mean():+.4f} std={ys_all.std():.4f} "
           f"min={ys_all.min():+.4f} max={ys_all.max():+.4f}")
+    n_cmd = sum(1 for _, _, c in rows + val_rows if c)
+    print(f"commands: {n_cmd} turn-labeled frames "
+          f"({100.0 * n_cmd / max(1, len(rows) + len(val_rows)):.1f}%)")
 
-    frames_all = np.stack([load_rgb(p) for p, _ in train_rows])
-    ys_all = np.array([y for _, y in train_rows], dtype=np.float32)
-    frames, ys = frames_all[::args.stride], ys_all[::args.stride]
+    frames_all = np.stack([load_rgb(p) for p, _, _ in train_rows])
+    ys_all = np.array([y for _, y, _ in train_rows], dtype=np.float32)
+    cs_all = np.array([c for _, _, c in train_rows], dtype=np.int64)
+    frames, ys, cs = (frames_all[::args.stride], ys_all[::args.stride],
+                      cs_all[::args.stride])
     del frames_all
-    val_frames = np.stack([load_rgb(p) for p, _ in val_rows])
-    val_ys = np.array([y for _, y in val_rows], dtype=np.float32)
+    val_frames = np.stack([load_rgb(p) for p, _, _ in val_rows])
+    val_ys = np.array([y for _, y, _ in val_rows], dtype=np.float32)
+    val_cs = np.array([c for _, _, c in val_rows], dtype=np.int64)
     split = len(frames)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"device: {device}, train={len(train_rows)}, val={len(val_rows)}")
@@ -306,9 +344,11 @@ def main() -> None:
         model.eval()
         preds = []
         with torch.no_grad():
-            for start in range(0, len(val_frames), args.batch):
-                batch = np.stack([to_yuv(f) for f in val_frames[start:start + args.batch]])
-                preds.append(model(torch.from_numpy(batch).to(device)).squeeze(1).cpu())
+        for start in range(0, len(val_frames), args.batch):
+            batch = np.stack([to_yuv(f) for f in val_frames[start:start + args.batch]])
+            preds.append(model(torch.from_numpy(
+                with_cmd_planes(batch, val_cs[start:start + args.batch])).to(device)
+                .squeeze(1).cpu())
         p = torch.cat(preds).numpy()
         corr = float(np.corrcoef(p, val_ys)[0, 1]) if len(p) > 2 else 0.0
         print(f"    [val] mae={np.abs(p - val_ys).mean():.4f} corr={corr:+.3f} "
@@ -321,12 +361,17 @@ def main() -> None:
         losses = []
         for start in range(0, len(order), args.batch):
             idx = order[start:start + args.batch]
-            batch, targets = [], []
+            batch, targets, cmds = [], [], []
             for i in idx:
                 img, sign = augment(frames[i], aug_rng)
                 batch.append(to_yuv(img))
                 targets.append(ys[i] * sign)
-            xb = torch.from_numpy(np.stack(batch)).to(device)
+                cmd = cs[i]
+                if sign < 0 and cmd in (1, 2):
+                    cmd = 3 - cmd  # a flipped turn scene demonstrates the opposite turn
+                cmds.append(cmd)
+            xb = torch.from_numpy(
+                with_cmd_planes(np.stack(batch), np.array(cmds, dtype=np.int64))).to(device)
             yb = torch.from_numpy(np.array(targets, dtype=np.float32)).to(device)
             loss = nn.functional.mse_loss(model(xb).squeeze(1), yb)
             opt.zero_grad()

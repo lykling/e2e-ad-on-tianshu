@@ -131,6 +131,7 @@ bool Dataset::load(const std::string& dir) {
   const int ic_steer = column_of(header, {"steering_angle", "angle", "steering"});
   const int ic_frame = column_of(header, {"frame", "filename", "image", "frame_id"});
   const int ic_time = column_of(header, {"timestamp", "time"});
+  const int ic_cmd = column_of(header, {"command", "cmd"});
   if (ic_steer < 0 || ic_frame < 0) {
     static_cast<void>(std::fprintf(stderr,
                                    "dataset: header lacks steering/frame columns "
@@ -153,6 +154,11 @@ bool Dataset::load(const std::string& dir) {
     if (rec.image_path.empty()) {
       ++skipped;
       continue;
+    }
+    if (ic_cmd >= 0 && cells.size() > static_cast<std::size_t>(ic_cmd) &&
+        !cells[static_cast<std::size_t>(ic_cmd)].empty()) {
+      const int c = std::stoi(cells[static_cast<std::size_t>(ic_cmd)]);
+      rec.cmd = static_cast<std::uint8_t>(c < 0 || c > 2 ? 0 : c);
     }
     if (ic_time >= 0 && cells.size() > static_cast<std::size_t>(ic_time)) {
       rec.timestamp = std::stod(cells[static_cast<std::size_t>(ic_time)]);
@@ -187,6 +193,9 @@ bool Dataset::frame(std::size_t i, DriveFrame* out) const {
   }
   const bool ok = rgb_to_frame(data, w, h, i, out);
   stbi_image_free(data);
+  if (ok) {
+    out->cmd = rows_[i].cmd;
+  }
   return ok;
 }
 

@@ -39,7 +39,9 @@ void dump(const std::string& dir, const char* name, const std::vector<float>& da
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    static_cast<void>(std::fprintf(stderr, "usage: fwd_check <weights.bin> <tensor.f32> [dumpdir]\n"));
+    static_cast<void>(std::fprintf(stderr,
+                                   "usage: fwd_check <weights.bin> <tensor.f32> [dumpdir] [cmd]\n"
+                                   "       cmd: 0 straight / 1 left / 2 right (default 0)\n"));
     return 2;
   }
   e2e::PilotNet net;
@@ -58,6 +60,11 @@ int main(int argc, char** argv) {
     return 5;
   }
   static_cast<void>(std::fclose(f));
+  // Optional command (0 straight / 1 left / 2 right) selects the one-hot
+  // planes appended by the forward pass.
+  if (argc >= 5) {
+    t.cmd = static_cast<std::uint8_t>(std::atoi(argv[4]));
+  }
   static_cast<void>(std::printf("%.6f\n", static_cast<double>(net.forward(t))));
   if (argc == 4) {
     net.dump_stages(t, argv[3]);

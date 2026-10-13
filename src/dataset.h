@@ -31,6 +31,7 @@ struct DatasetRecord {
   double timestamp = 0.0;  // seconds, from the csv when present
   std::string image_path;  // resolved path to the frame file
   float steer_ref = 0.0F;  // recorded steering [rad]
+  std::uint8_t cmd = 0;    // navigation command (see messages.h; 0 = none)
 };
 
 class Dataset {

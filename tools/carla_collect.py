@@ -158,7 +158,7 @@ def main() -> None:
     write_header = not (args.append and os.path.exists(csv_path))
     with open(csv_path, "a" if args.append else "w") as csv:
         if write_header:
-            csv.write("timestamp,frame,camera,steering_angle\n")
+            csv.write("timestamp,frame,camera,steering_angle,x,y,speed\n")
         for tick in range(total_ticks):
             time.sleep(max(0.0, next_tick - time.time()))
             next_tick += 0.1
@@ -206,7 +206,9 @@ def main() -> None:
                     label += args.lr_offset_rad
                 elif cname == "right":
                     label -= args.lr_offset_rad
-                csv.write(f"{(args.tick_offset + tick) * 100},{name},{cname},{label:.6f}\n")
+                loc = vehicle.get_location()
+                csv.write(f"{(args.tick_offset + tick) * 100},{name},{cname},"
+                          f"{label:.6f},{loc.x:.2f},{loc.y:.2f},{speed:.2f}\n")
             kept += 1
             if tick % 300 == 0:
                 csv.flush()

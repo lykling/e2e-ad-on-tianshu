@@ -27,6 +27,13 @@ inline constexpr int kInH = 66;  // PilotNet input height [px]
 inline constexpr int kInW = 200;  // PilotNet input width [px]
 inline constexpr int kInC = 3;   // Y, U, V planes
 
+// Navigation command riding the frame through the flow: 0 straight,
+// 1 left, 2 right (CILR-style conditional imitation input; the net's
+// first conv also sees it as 3 one-hot planes).
+inline constexpr std::uint8_t kCmdStraight = 0;
+inline constexpr std::uint8_t kCmdLeft = 1;
+inline constexpr std::uint8_t kCmdRight = 2;
+
 inline constexpr std::size_t kFrameElems =
     static_cast<std::size_t>(kInH) * static_cast<std::size_t>(kInW) * static_cast<std::size_t>(kInC);
 
@@ -34,12 +41,14 @@ inline constexpr std::size_t kFrameElems =
 struct DriveFrame {
   std::uint64_t t;
   std::array<std::uint8_t, kFrameElems> px;  // RGB, HWC layout
+  std::uint8_t cmd;  // kCmdStraight / kCmdLeft / kCmdRight
 };
 
 // NOLINTNEXTLINE(misc-use-internal-linkage)  // same ordering constraint
 struct DriveTensor {
   std::uint64_t t;
   std::array<float, kFrameElems> x;  // YUV planes, CHW layout, [0, 1]
+  std::uint8_t cmd;  // carried for the forward pass's one-hot planes
 };
 
 // NOLINTNEXTLINE(misc-use-internal-linkage)  // same ordering constraint

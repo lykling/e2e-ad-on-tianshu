@@ -85,6 +85,12 @@ def main() -> None:
                     help="also record a rear chase camera to this directory; "
                          "frames are indexed to match --record for side-by-side "
                          "composition")
+    ap.add_argument("--turn-plan", default="",
+                    help="comma list of junction turns for the net's command "
+                         "input, e.g. 'l,l' - each junction encountered advances "
+                         "the plan; entries l/r/s map to left/right/straight. "
+                         "The command activates while a junction sits within "
+                         "~20 m ahead (matching the trainer's labeling window)")
     args = ap.parse_args()
 
     client = carla.Client(args.host, args.port)
@@ -199,6 +205,10 @@ def main() -> None:
         rec_idx = 0
         brake_ticks = 0
         collided = False
+        plan = [{"l": 1, "r": 2, "s": 0}[p.strip().lower()]
+                for p in args.turn_plan.split(",") if p.strip()]
+        plan_i = 0
+        prev_near = False
         while time.time() < deadline:
             if collision_event.is_set():
                 if not collided:
@@ -229,12 +239,21 @@ def main() -> None:
             arr = np.frombuffer(img.raw_data, dtype=np.uint8)
             arr = arr.reshape(img.height, img.width, 4)
             rgb = arr[:, :, :3][:, :, ::-1].tobytes()  # BGRA -> RGB
+            wp_now = carla_map.get_waypoint(vehicle.get_location())
+            nxt = wp_now.next(20.0)
+            junction_near = wp_now.is_junction or bool(nxt and nxt[-1].is_junction)
+            if prev_near and not junction_near:
+                plan_i += 1  # a junction passed: advance the turn plan
+            prev_near = junction_near
+            nav_cmd = (plan[plan_i]
+                       if plan and plan_i < len(plan) and junction_near else 0)
             if record_dir:
                 img.save_to_disk(os.path.join(record_dir, f"{rec_idx:06d}.png"))
                 save_chase(rec_idx)
                 rec_idx += 1
+            # Protocol v1: [u32 len][u8 cmd][RGB]; len counts RGB only.
             try:
-                conn.sendall(struct.pack("<I", len(rgb)) + rgb)
+                conn.sendall(struct.pack("<I", len(rgb)) + bytes([nav_cmd]) + rgb)
                 sent += 1
             except OSError:
                 print("bridge: flow disconnected")
@@ -275,7 +294,7 @@ def main() -> None:
                 off = ((tr.x - ctr.location.x) * right.x
                        + (tr.y - ctr.location.y) * right.y)
                 print(f"bridge: tick={ticks} speed={speeds[-1]:5.1f} km/h "
-                      f"steer={steer:+.3f} raw={steer_raw:+.3f} "
+                      f"steer={steer:+.3f} raw={steer_raw:+.3f} cmd={nav_cmd} "
                       f"pos=({tr.x:6.1f},{tr.y:6.1f}) off={off:+.2f} "
                       f"j={int(wp.is_junction)} timeouts={timeouts}")
         print("bridge: duration reached - destroying actors (the car disappearing"

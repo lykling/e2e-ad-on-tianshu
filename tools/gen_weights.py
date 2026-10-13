@@ -26,7 +26,9 @@ import argparse
 import random
 import struct
 
-CONV = [(3, 24, 5, 2), (24, 36, 5, 2), (36, 48, 5, 2), (48, 64, 3, 1), (64, 64, 3, 1)]
+# First conv input = 3 YUV planes + 3 one-hot command planes (mirrors
+# src/pilotnet.h; command semantics documented there).
+CONV = [(6, 24, 5, 2), (24, 36, 5, 2), (36, 48, 5, 2), (48, 64, 3, 1), (64, 64, 3, 1)]
 FC = [100, 50, 10, 1]
 FLAT = 1 * 18 * 64
 

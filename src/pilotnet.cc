@@ -14,6 +14,7 @@
 
 #include "pilotnet.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -29,8 +30,17 @@ using StageSink = std::function<void(const char*, const std::vector<float>&)>;
 float elu(float v) { return v > 0.0F ? v : std::expm1(v); }
 
 float forward_staged(const DriveTensor& in, const std::vector<float>& w, const StageSink& sink) {
-  std::vector<float> cur(in.x.begin(), in.x.end());
-  int ch = kInC;
+  // Input assembly: 3 YUV planes + 3 one-hot command planes. Legacy
+  // 3-channel blobs carry zeroed command weights, so the planes are
+  // inert there and the pass degrades to the pure-image net.
+  constexpr std::size_t plane = static_cast<std::size_t>(kInH) * kInW;
+  std::vector<float> cur;
+  cur.reserve(kFrameElems * 2);
+  cur.insert(cur.end(), in.x.begin(), in.x.end());
+  for (int c = 0; c < 3; ++c) {
+    const float v = (in.cmd <= 2 && static_cast<int>(in.cmd) == c) ? 1.0F : 0.0F;
+    cur.insert(cur.end(), plane, v);
+  }
   int h = kInH;
   int wdim = kInW;
   std::size_t off = 0;
@@ -70,7 +80,6 @@ float forward_staged(const DriveTensor& in, const std::vector<float>& w, const S
       }
     }
     cur = std::move(next);
-    ch = cs.out_c;
     h = oh;
     wdim = ow;
     off += ww + static_cast<std::size_t>(cs.out_c);
@@ -127,6 +136,12 @@ std::size_t PilotNet::param_count() {
   return total;
 }
 
+std::size_t PilotNet::legacy_param_count() {
+  const std::size_t cmd_taps = static_cast<std::size_t>(kConvSpec[0].out_c) * 3 *
+                               static_cast<std::size_t>(kConvSpec[0].k) * kConvSpec[0].k;
+  return param_count() - cmd_taps;
+}
+
 bool PilotNet::load(const std::string& path) {
   std::ifstream file(path, std::ios::binary | std::ios::ate);
   if (!file) {
@@ -134,19 +149,45 @@ bool PilotNet::load(const std::string& path) {
   }
   const std::streamsize bytes = file.tellg();
   const std::size_t want = param_count() * sizeof(float);
-  if (bytes < 0 || static_cast<std::size_t>(bytes) != want) {
+  const std::size_t legacy = legacy_param_count() * sizeof(float);
+  if (bytes < 0 || (static_cast<std::size_t>(bytes) != want &&
+                    static_cast<std::size_t>(bytes) != legacy)) {
     static_cast<void>(std::fprintf(stderr,
-                                   "pilotnet: '%s' is %zd bytes, expected %zu "
-                                   "(layout mismatch with the layer table?)\n",
-                                   path.c_str(), static_cast<long>(bytes), want));
+                                    "pilotnet: '%s' is %zd bytes, expected %zu "
+                                    "(or legacy %zu; layout mismatch with the layer table?)\n",
+                                    path.c_str(), static_cast<long>(bytes), want, legacy));
     return false;
   }
   file.seekg(0, std::ios::beg);
-  w_.resize(param_count());
-  file.read(reinterpret_cast<char*>(w_.data()),  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
-            static_cast<std::streamsize>(want));
-  ready_ = static_cast<bool>(file);
-  return ready_;
+  if (static_cast<std::size_t>(bytes) == want) {
+    w_.resize(param_count());
+    file.read(reinterpret_cast<char*>(w_.data()),  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+              static_cast<std::streamsize>(want));
+    ready_ = static_cast<bool>(file);
+    return ready_;
+  }
+  // Legacy 3-channel blob: zero-pad conv1's command taps per filter (the
+  // remaining layers share offsets after the conv1 block).
+  std::vector<float> old(static_cast<std::size_t>(bytes) / sizeof(float));
+  file.read(reinterpret_cast<char*>(old.data()), bytes);  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+  if (!file) {
+    return false;
+  }
+  w_.assign(param_count(), 0.0F);
+  constexpr int out0 = 24;   // kConvSpec[0].out_c
+  constexpr int k0 = 5;      // kConvSpec[0].k
+  constexpr std::size_t old_taps = 3 * static_cast<std::size_t>(k0) * k0;
+  constexpr std::size_t new_taps = 6 * static_cast<std::size_t>(k0) * k0;
+  for (int oc = 0; oc < out0; ++oc) {
+    std::copy_n(old.begin() + static_cast<std::size_t>(oc) * old_taps, old_taps,
+                w_.begin() + static_cast<std::size_t>(oc) * new_taps);
+  }
+  const std::size_t old_off = out0 * old_taps;   // biases, then the rest
+  const std::size_t new_off = out0 * new_taps;
+  std::copy_n(old.begin() + static_cast<std::ptrdiff_t>(old_off),
+              old.size() - old_off, w_.begin() + static_cast<std::ptrdiff_t>(new_off));
+  ready_ = true;
+  return true;
 }
 
 void PilotNet::load_zero() {

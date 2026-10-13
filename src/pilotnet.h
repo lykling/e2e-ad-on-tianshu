@@ -35,8 +35,11 @@ struct ConvSpec {
   int k;
   int stride;
 };
+// First conv input = 3 YUV planes + 3 one-hot command planes (see
+// messages.h); command weights land after each filter's YUV taps, so a
+// legacy 3-channel blob zero-pads per filter into this layout.
 inline constexpr ConvSpec kConvSpec[] = {
-    {3, 24, 5, 2}, {24, 36, 5, 2}, {36, 48, 5, 2}, {48, 64, 3, 1}, {64, 64, 3, 1}};
+    {6, 24, 5, 2}, {24, 36, 5, 2}, {36, 48, 5, 2}, {48, 64, 3, 1}, {64, 64, 3, 1}};
 inline constexpr int kFcSpec[] = {100, 50, 10, 1};
 inline constexpr int kFlat = 1 * 18 * 64;  // conv5 output (1 x 18 x 64)
 
@@ -54,6 +57,9 @@ class PilotNet {
 
   [[nodiscard]] bool ready() const { return ready_; }
   [[nodiscard]] static std::size_t param_count();
+  // Blob size of the pre-command (3-channel conv1) layout, accepted by
+  // load() for warm-start weights.
+  [[nodiscard]] static std::size_t legacy_param_count();
 
   // Runs the forward pass and returns the predicted steering [rad].
   [[nodiscard]] float forward(const DriveTensor& in) const;

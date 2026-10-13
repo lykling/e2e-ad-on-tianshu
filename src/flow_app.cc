@@ -194,10 +194,15 @@ int main() try {
       [&dataset, replay, &link](std::uint64_t t) {
         DriveFrame f{};
         if (link.alive) {
+          // Protocol v1: [u32 len][u8 cmd][RGB bytes]; len counts the RGB
+          // payload only. The command byte feeds the net's one-hot planes.
           std::uint32_t len = 0;
+          std::uint8_t nav_cmd = 0;
           if (recv_all(link.fd, &len, sizeof(len)) && len == kCarlaFullFrame &&
+              recv_all(link.fd, &nav_cmd, 1) &&
               recv_all(link.fd, link.buf.data(), len) &&
               e2e::rgb_to_frame(link.buf.data(), 640, 480, t, &f)) {
+            f.cmd = nav_cmd > 2 ? 0 : nav_cmd;
             return f;
           }
           link.alive = false;  // bridge closed or protocol mismatch
@@ -227,6 +232,7 @@ int main() try {
   // Preprocess: BT.601 full-range RGB -> YUV planes (CHW), scaled to [0, 1].
   auto yuv = camera.map<DriveTensor>([](const DriveFrame& f) {
     DriveTensor out{};
+    out.cmd = f.cmd;
     out.t = f.t;
     const std::size_t plane = static_cast<std::size_t>(kInH) * kInW;
     for (int y = 0; y < kInH; ++y) {
