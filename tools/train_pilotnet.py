@@ -344,11 +344,11 @@ def main() -> None:
         model.eval()
         preds = []
         with torch.no_grad():
-        for start in range(0, len(val_frames), args.batch):
-            batch = np.stack([to_yuv(f) for f in val_frames[start:start + args.batch]])
-            preds.append(model(torch.from_numpy(
-                with_cmd_planes(batch, val_cs[start:start + args.batch])).to(device)
-                .squeeze(1).cpu())
+            for start in range(0, len(val_frames), args.batch):
+                batch = np.stack([to_yuv(f) for f in val_frames[start:start + args.batch]])
+                xb = torch.from_numpy(
+                    with_cmd_planes(batch, val_cs[start:start + args.batch])).to(device)
+                preds.append(model(xb).squeeze(1).cpu())
         p = torch.cat(preds).numpy()
         corr = float(np.corrcoef(p, val_ys)[0, 1]) if len(p) > 2 else 0.0
         print(f"    [val] mae={np.abs(p - val_ys).mean():.4f} corr={corr:+.3f} "
