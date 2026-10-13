@@ -30,6 +30,7 @@ camera 回放 source ──map──> 预处理（BT.601 RGB→YUV、归一化�
 | M4 | CARLA 闭环驾驶距离迭代（曲线均衡微调 × 速度策略） | ✅ 71 m → **~91 m**（`--steer-balance 0.5` + `--export-last` sim-only 微调；桥 `--throttle 0.12` ≈5 km/h；归因到 x≈25.5 路口路缘：先偏左车道再 S 回正削右路缘，跨 4.4-7.9 km/h 均复现，属车道居中精度（数据问题）而非标定问题） |
 | M5 | 恢复数据迭代（三相机 PilotNet 式左右视角 + 标签修正） | ✅ ~91 m → **~108 m**（采集器 `--lr-cameras`：左右 y=±1 m 相机配 ±0.15 rad 回正标签，922×3 帧；重训后 mean\|车道偏离\| 0.43→0.25 m，三连跑 107.6/107.0/108.0 m，两个路口弯正常通过；终点=108 m 处 junction 内 +2-3 m 右偏——剩余缺口在路口行为，见下阶段） |
 | M6 | 导航指令输入（CILR 条件模仿） | ✅ ~108 m → **1.4 km 持续巡航**（协议 v1 下行加 1 字节指令；conv1 输入 3ch YUV + 3ch one-hot 指令平面，legacy 3ch 权重零填充热启动；轨迹前瞻 3.5 s 自动标注指令，符号自检 L=−0.116/R=+0.127；桥 `--turn-plan l,l` 按前方 20 m junction 触发。600 s 长跑：1406 m 零碰撞、8 个路口全过、车道偏离有界（分季度 mean\|off\| 0.39/0.30/0.33/0.33 无增长）；boot 方差偶发路口内右漂早撞（35 m，内存偏紧时复现）。torch↔C++ 前向三指令值 1e-6 对齐） |
+| M7 | 速度通道（Phase S：P 控纵向 + 红灯规则壳，"从巡航到会停"） | ✅ 协议 v3（下行加 1 字节量化速度 `v_q=v*17`）/ 上行 v2（`[f32 steer][f32 v_des]`）；conv1 7ch（+自车速度平面），末层 2 宽（steer + v_des/15）；四格式 blob 兼容扩展（254630/254030/254019/252219，steer 位等价可验）；桥 P 控油门/刹车 + 红灯壳（红灯停/保持/绿灯再起步）+ vfloor 防死锁。采集 14,083 帧（10 NPC + 红灯，990 停止帧）。**600 s 验收：1904 m 零碰撞、30 次转弯、10 次减速事件、红灯完整停-走循环（1667 tick 停止）**。两级探针定案：速度决定变量（灯态/NPC）不在单帧 66×200 可见信息内（联合微调 corr −0.07、冻结全特征新头 corr −0.05）→ 网络速度头 = 边际调制器，"会停"由规则壳承担（System-2 分工）；联合微调会稀释转向 authority（闭环路口发散而离线指标正常）→ `--freeze-trunk` 只训速度行（steer 位等价 1406 m 权重）。转向闭环包络实证：命令 >2.2 m/s（实际 ~1.5）在出生路口 14 km/h 撞——默认 vmax 2.2/vfloor 1.5 即验证包络；boot 方差仍在（同配置 26 m↔1904 m） |
 
 数据事实：官方 `Ch2_001/final_example.csv` 是**模板假角度**（官方 README 有警告；实证：以其为标签自分割训练 corr≈0 且预测塌缩为常数）——仅作视觉素材，不作评估集；真实评估用 HMB 留出段。
 
@@ -59,7 +60,8 @@ E2E_DATA_DIR=data/raw/Ch2_002_segments/HMB_5 E2E_REPLAY_INTERVAL_MS=1 ./build/pi
 # 录制回放（离屏满速，出 MP4 平滑观看）：
 ~/carla/CarlaUE4.sh -RenderOffScreen -nosound                            # 1b. 无头服务器
 .venv-carla/bin/python tools/carla_bridge.py --duration 60 --sync --record /tmp/rec  # 2. 桥+控制(+录制)
-#    速度策略：--throttle 0.12（≈5 km/h）给弯道留反应余量（71 m→91 m 关键之一）；
+#    纵向（M7 起）：网络输出 v_des，桥 P 控油门/刹车跟踪；默认包络 --vmax 2.2/--vfloor 1.5
+#    （闭环验证值：命令 2.2 经 P 下垂实际 ~1.5 m/s；红灯由规则壳停/保持/绿灯再起步）；
 #    转向标定旋钮（默认关）：--steer-alpha EMA / --steer-rate 每帧限幅；--log-every 10 细化遥测
 ffmpeg -framerate 10 -i /tmp/rec/%06d.png -c:v libx264 -pix_fmt yuv420p -r 30 loop.mp4
 E2E_CARLA=1 E2E_WEIGHTS=weights/pilotnet_carla.bin ./build/pilotnet_drive  # 3. flow（微调权重）
@@ -74,12 +76,15 @@ E2E_CARLA=1 E2E_WEIGHTS=weights/pilotnet_carla.bin ./build/pilotnet_drive  # 3. 
 
 ## 权重文件布局
 
-单一 float32 blob，层序展开；镜像表在 `src/pilotnet.h` 与
-`tools/gen_weights.py`（改其中一处必须同步另一处）：
+单一 float32 blob，层序展开；镜像表在 `src/pilotnet.h`、
+`tools/gen_weights.py` 与 `tools/train_pilotnet.py`（改其中一处必须同步其余）：
 
 - 每 conv 层：`[out*in*k*k 权重 (out,in,kh,kw) 行主序] + [out 偏置]`
-- conv 链后展平 1152，接 FC 100→50→10→1，每层 `[out*in 权重] + [out 偏置]`
-- 总量 252,219 float（约 1MB）
+- conv1 输入 7ch（YUV + 3 指令平面 + 速度平面），conv 链后展平 1152，
+  接 FC 100→50→10→**2**（steer rad + v_des/15），每层 `[out*in 权重] + [out 偏置]`
+- 当前 254,630 float；历史格式 254,030（6ch 2 宽）/ 254,019（6ch 1 宽）/
+  252,219（3ch 1 宽）由加载器按尺寸自动零填充扩展（steer 路径位等价），
+  新增平面/输出的 taps 零初始化，速度偏置以巡航值起步
 
 ## tianshu 集成方式
 
