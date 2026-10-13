@@ -198,15 +198,18 @@ int main() try {
       [&dataset, replay, &link](std::uint64_t t) {
         DriveFrame f{};
         if (link.alive) {
-          // Protocol v1: [u32 len][u8 cmd][RGB bytes]; len counts the RGB
-          // payload only. The command byte feeds the net's one-hot planes.
+          // Protocol v3 downlink: [u32 len][u8 cmd][u8 v_q][RGB bytes];
+          // len counts the RGB payload only. The command byte feeds the
+          // net's one-hot planes, v_q (= v m/s * 17) its speed plane.
           std::uint32_t len = 0;
           std::uint8_t nav_cmd = 0;
+          std::uint8_t v_q = 0;
           if (recv_all(link.fd, &len, sizeof(len)) && len == kCarlaFullFrame &&
-              recv_all(link.fd, &nav_cmd, 1) &&
+              recv_all(link.fd, &nav_cmd, 1) && recv_all(link.fd, &v_q, 1) &&
               recv_all(link.fd, link.buf.data(), len) &&
               e2e::rgb_to_frame(link.buf.data(), 640, 480, t, &f)) {
             f.cmd = nav_cmd > 2 ? 0 : nav_cmd;
+            f.v = v_q;
             return f;
           }
           link.alive = false;  // bridge closed or protocol mismatch
@@ -237,6 +240,7 @@ int main() try {
   auto yuv = camera.map<DriveTensor>([](const DriveFrame& f) {
     DriveTensor out{};
     out.cmd = f.cmd;
+    out.v = f.v;
     out.t = f.t;
     const std::size_t plane = static_cast<std::size_t>(kInH) * kInW;
     for (int y = 0; y < kInH; ++y) {

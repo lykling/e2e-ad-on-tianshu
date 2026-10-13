@@ -35,19 +35,23 @@ struct ConvSpec {
   int k;
   int stride;
 };
-// First conv input = 3 YUV planes + 3 one-hot command planes (see
-// messages.h); command weights land after each filter's YUV taps, so a
-// legacy 3-channel blob zero-pads per filter into this layout.
+// First conv input = 3 YUV planes + 3 one-hot command planes + 1
+// ego-speed plane (see messages.h). Later-added taps land after each
+// filter's earlier taps in plane order, so older blobs zero-pad per
+// filter into this layout.
 inline constexpr ConvSpec kConvSpec[] = {
-    {6, 24, 5, 2}, {24, 36, 5, 2}, {36, 48, 5, 2}, {48, 64, 3, 1}, {64, 64, 3, 1}};
+    {7, 24, 5, 2}, {24, 36, 5, 2}, {36, 48, 5, 2}, {48, 64, 3, 1}, {64, 64, 3, 1}};
 // Two outputs: [steering rad, speed / kSpeedScale]. Mirrored in
 // tools/train_pilotnet.py and tools/gen_weights.py — keep in sync.
 inline constexpr int kFcSpec[] = {100, 50, 10, 2};
 inline constexpr int kFlat = 1 * 18 * 64;  // conv5 output (1 x 18 x 64)
-// Speed head scale [m/s] and the bias given to warm-started speed
+// Speed head/input scale [m/s] and the bias given to warm-started speed
 // outputs (a steer-only blob serves like a fixed cruise).
 inline constexpr float kSpeedScale = 15.0F;
 inline constexpr float kCruiseNorm = 0.35F;
+// Speed-plane quantization on the wire: byte value = v [m/s] * 17, so
+// the decoded plane constant v/SPEED_SCALE is exactly byte/255.
+inline constexpr float kSpeedQuant = 17.0F;
 
 struct DriveOut {
   float steer;  // predicted steering angle [rad]
@@ -68,10 +72,10 @@ class PilotNet {
 
   [[nodiscard]] bool ready() const { return ready_; }
   [[nodiscard]] static std::size_t param_count();
-  // Blob sizes of the older layouts accepted by load() for warm starts:
-  // the pre-speed 1-wide head (254019) and the pre-command 3-channel
-  // conv1 with a 1-wide head (252219).
-  [[nodiscard]] static std::size_t cmd_param_count();
+  // Older blob sizes accepted by load() (each lacks one history step):
+  // no speed-input plane / no speed head / no command planes either.
+  [[nodiscard]] static std::size_t sixch_param_count();
+  [[nodiscard]] static std::size_t cmd1_param_count();
   [[nodiscard]] static std::size_t legacy_param_count();
 
   // Runs the forward pass: steering [rad] + desired speed [m/s].

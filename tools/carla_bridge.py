@@ -17,8 +17,9 @@
 
 Relays RGB camera frames from CARLA to the tianshu flow over TCP and
 applies the returned steering + desired speed to the ego vehicle.
-Protocol: bridge -> flow [u32 length][u8 cmd][RGB bytes] (v1 downlink,
-len counts the RGB payload only), flow -> bridge [f32 steer][f32 v_des]
+Protocol: bridge -> flow [u32 length][u8 cmd][u8 v_q][RGB bytes] (v3
+downlink, len counts the RGB payload only; v_q = speed m/s * 17 feeds
+the net's ego-speed input plane), flow -> bridge [f32 steer][f32 v_des]
 (v2 uplink). The loop is lockstep: one frame per synchronous tick, the
 next tick waits for the reply (2s timeout holds the last steer and
 v_des).
@@ -271,9 +272,13 @@ def main() -> None:
                 img.save_to_disk(os.path.join(record_dir, f"{rec_idx:06d}.png"))
                 save_chase(rec_idx)
                 rec_idx += 1
-            # Protocol v1: [u32 len][u8 cmd][RGB]; len counts RGB only.
+            # Protocol v3 downlink: [u32 len][u8 cmd][u8 v_q][RGB]; len
+            # counts RGB only, v_q = v m/s * 17 (byte/255 == v/15 plane).
+            vv = vehicle.get_velocity()
+            v_ms = (vv.x**2 + vv.y**2 + vv.z**2) ** 0.5
+            v_q = max(0, min(255, round(v_ms * 17.0)))
             try:
-                conn.sendall(struct.pack("<I", len(rgb)) + bytes([nav_cmd]) + rgb)
+                conn.sendall(struct.pack("<I", len(rgb)) + bytes([nav_cmd, v_q]) + rgb)
                 sent += 1
             except OSError:
                 print("bridge: flow disconnected")
@@ -297,8 +302,6 @@ def main() -> None:
                     rate_norm = args.steer_rate / max_steer_rad
                     cmd = max(steer - rate_norm, min(steer + rate_norm, cmd))
                 steer = cmd
-            v = vehicle.get_velocity()
-            v_ms = (v.x**2 + v.y**2 + v.z**2) ** 0.5
             v_des_list.append(v_des)
             err = v_des - v_ms
             if v_des < 0.3 and v_ms < 0.3:

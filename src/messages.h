@@ -42,6 +42,7 @@ struct DriveFrame {
   std::uint64_t t;
   std::array<std::uint8_t, kFrameElems> px;  // RGB, HWC layout
   std::uint8_t cmd;  // kCmdStraight / kCmdLeft / kCmdRight
+  std::uint8_t v;    // ego speed * kSpeedQuant (pilotnet.h), quantized byte
 };
 
 // NOLINTNEXTLINE(misc-use-internal-linkage)  // same ordering constraint
@@ -49,6 +50,7 @@ struct DriveTensor {
   std::uint64_t t;
   std::array<float, kFrameElems> x;  // YUV planes, CHW layout, [0, 1]
   std::uint8_t cmd;  // carried for the forward pass's one-hot planes
+  std::uint8_t v;    // carried for the forward pass's speed plane
 };
 
 // NOLINTNEXTLINE(misc-use-internal-linkage)  // same ordering constraint

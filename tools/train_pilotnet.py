@@ -23,6 +23,13 @@ and desired speed, the latter normalized by SPEED_SCALE (m/s) and
 denormalized in the C++ forward. Rows whose csv lacks a speed column
 contribute to the steering loss only (masked speed term).
 
+Ego speed input (Phase S): a single frame cannot disambiguate "open
+road at 8 m/s" from "braking to a stop" (measured: single-image speed
+corr ~0 on held-out regions), so the recorded speed at frame time is
+fed back as a 7th input plane - the policy closes the loop around the
+speed state, learning decel profiles and stop equilibria instead of the
+ unconditional scene mean.
+
 Dataset layout: same as the C++ loader — a segment directory with a
 metadata csv (steering.csv / interpolated.csv / final_example.csv, then
 any csv) whose steering and frame columns are resolved by alias
@@ -48,21 +55,21 @@ IN_H, IN_W, IN_C = 66, 200, 3
 # visually on Ch2_001 + HMB_2). Frames shorter than the band pass through
 # uncropped (e.g. the synthetic fixture).
 CROP_TOP, CROP_BOT = 140, 40
-# The first conv sees YUV plus 3 one-hot command planes (0 straight,
-# 1 left, 2 right): CILR-style conditional imitation via input-channel
-# injection. Legacy 3-channel blobs warm-start with zeroed command
-# channels - the net starts as a pure image net and learns to use the
-# command during fine-tuning.
-CONV = [(6, 24, 5, 2), (24, 36, 5, 2), (36, 48, 5, 2), (48, 64, 3, 1), (64, 64, 3, 1)]
+# The first conv sees YUV, 3 one-hot command planes (0 straight, 1 left,
+# 2 right; CILR-style conditional imitation) and the ego-speed plane.
+# Older blobs zero-pad the extra taps per filter, so warm starts begin
+# as the pure YUV net and grow into the new inputs during fine-tuning.
+CONV = [(7, 24, 5, 2), (24, 36, 5, 2), (36, 48, 5, 2), (48, 64, 3, 1), (64, 64, 3, 1)]
 # Two outputs: [steer rad, speed/SPEED_SCALE]. Older blobs with a 1-wide
 # head warm-start by copying the steer column and initializing the speed
-# column to zero with a cruise bias (see load_flat).
+# column to zero with a cruise bias (see expand_blob).
 FC = [100, 50, 10, 2]
 FLAT = 1152
 CMD_PLANES = 3
 # Mirrored with src/pilotnet.h (kSpeedScale / kCruiseNorm): the speed
-# head output is v/SPEED_SCALE, and warm-started speed biases start at
-# CRUISE_NORM*SPEED_SCALE m/s so a steer-only blob serves like a cruise.
+# head output and input plane both use v/SPEED_SCALE, and warm-started
+# speed biases start at CRUISE_NORM*SPEED_SCALE m/s so a steer-only blob
+# serves like a cruise.
 SPEED_SCALE = 15.0
 CRUISE_NORM = 0.35
 
@@ -110,7 +117,7 @@ def col_index(header, aliases):
     return -1
 
 
-def load_rows(seg: str):
+def load_rows(seg: str, speed_lookahead: int = 0):
     meta = find_csv(seg)
     if not meta:
         sys.exit(f"error: no metadata csv under {seg}")
@@ -124,7 +131,7 @@ def load_rows(seg: str):
         ic_speed = col_index(header, SPEED_ALIASES)
         if ic_steer < 0 or ic_frame < 0:
             sys.exit(f"error: {meta} lacks steering/frame columns")
-        rows, skipped, per_cam = [], 0, {}
+        rows, cams, skipped, per_cam = [], [], 0, {}
         for cells in reader:
             if len(cells) <= max(ic_steer, ic_frame):
                 skipped += 1
@@ -145,8 +152,29 @@ def load_rows(seg: str):
             if not path:
                 skipped += 1
                 continue
-            rows.append((path, float(cells[ic_steer]), cmd, speed))
+            rows.append((path, float(cells[ic_steer]), cmd, speed, speed))
+            cams.append(camera)
             per_cam[camera] = per_cam.get(camera, 0) + 1
+    if speed_lookahead > 0:
+        # Decel anticipation: the speed TARGET becomes the minimum over
+        # the next `speed_lookahead` rows of the same camera stream, so
+        # approach frames carry the upcoming low speed as a smooth,
+        # scene-correlated goal (the image says "junction ahead", not
+        # "currently 8 m/s about to brake"). The speed INPUT stays the
+        # raw frame-time value. Streams are per camera - interleaved
+        # left/center/right rows must not mix.
+        for cam in per_cam:
+            idx = [i for i, c in enumerate(cams) if c == cam]
+            vals = [rows[i][3] for i in idx]
+            for k in range(len(idx)):
+                if vals[k] is None:
+                    continue
+                m = vals[k]
+                for j in range(k + 1, min(len(idx), k + 1 + speed_lookahead)):
+                    if vals[j] is not None and vals[j] < m:
+                        m = vals[j]
+                rows[idx[k]] = (rows[idx[k]][0], rows[idx[k]][1], rows[idx[k]][2],
+                                m, rows[idx[k]][4])
     cam_note = f" per_cam={per_cam}" if len(per_cam) > 1 else ""
     print(f"dataset: {len(rows)} frames from {meta} (skipped {skipped}){cam_note}")
     return rows
@@ -204,44 +232,72 @@ def build_model() -> nn.Module:
     return model
 
 
-def with_cmd_planes(batch: np.ndarray, cmds: np.ndarray) -> np.ndarray:
-    """(N,3,H,W) YUV + one-hot commands -> (N,6,H,W) model input."""
-    planes = np.zeros((len(batch), CMD_PLANES) + batch.shape[2:], dtype=np.float32)
+def speed_plane(v_ms) -> float:
+    """Ego-speed plane value: quantized through the wire byte (v*17/255)
+    so training sees exactly what serving sees (the bridge sends v_q)."""
+    if v_ms is None:
+        return CRUISE_NORM
+    return min(255.0, max(0.0, round(v_ms * 17.0))) / 255.0
+
+
+def with_state_planes(batch: np.ndarray, cmds: np.ndarray,
+                      v_norm: np.ndarray) -> np.ndarray:
+    """(N,3,H,W) YUV + one-hot commands + ego-speed plane -> (N,7,H,W).
+
+    v_norm rows carry speed_plane values (byte-quantized v/SPEED_SCALE);
+    rows without a recorded speed fall back to CRUISE_NORM (the same
+    value a steer-only warm start commands).
+    """
+    planes = np.zeros((len(batch), CMD_PLANES + 1) + batch.shape[2:], dtype=np.float32)
     planes[np.arange(len(batch)), cmds] = 1.0
+    planes[:, CMD_PLANES] = v_norm
     return np.concatenate([batch, planes], axis=1)
 
 
 def expand_blob(flat: np.ndarray) -> np.ndarray:
-    """Resolves older blob layouts to the current 2-wide-head layout.
+    """Resolves older blob layouts to the current 7-channel 2-wide-head
+    layout.
 
-    conv1's command taps slot inside each filter's tap block; the speed
-    output extends the final layer's [w_steer | w_speed | b_steer |
-    b_speed] tail, so the steer column and its bias keep their warm-start
-    values and the zeroed speed row plus a CRUISE_NORM bias make the net
-    command cruise speed until fine-tuning moves the speed head.
+    conv1's extra taps slot inside each filter's tap block in plane
+    order (YUV | cmd | speed), and the speed output extends the final
+    layer's [w_steer | w_speed | b_steer | b_speed] tail - so the steer
+    path and its bias keep their warm-start values, the new taps start
+    at zero, and the speed head starts at a cruise bias.
     """
     n_full = param_count()
     if flat.size == n_full:
         return flat
     out0, k0 = CONV[0][1], CONV[0][2]
-    cmd_taps = out0 * 3 * k0 * k0
     head_delta = FC[-2] + 1
-    n_cmd1 = n_full - head_delta
-    if flat.size == n_cmd1:
+    v_taps = out0 * k0 * k0            # speed-plane taps per conv1
+    cmd_taps = out0 * 3 * k0 * k0
+    n_s6 = n_full - v_taps             # 6ch (cmd) 2-wide head
+    n_cmd1 = n_s6 - head_delta         # 6ch 1-wide head
+    n_legacy = n_cmd1 - cmd_taps       # 3ch 1-wide head
+    if flat.size == n_s6:
         base = flat
-    elif flat.size == n_cmd1 - cmd_taps:
-        old_taps = 3 * k0 * k0
-        new_taps = (3 + CMD_PLANES) * k0 * k0
-        old_w = flat[: out0 * old_taps].reshape(out0, old_taps)
-        new_w = np.zeros((out0, new_taps), dtype=np.float32)
-        new_w[:, :old_taps] = old_w
-        base = np.concatenate([new_w.ravel(), flat[out0 * old_taps:]])
+    elif flat.size in (n_cmd1, n_legacy):
+        if flat.size == n_legacy:
+            old_taps = 3 * k0 * k0
+            old_w = flat[: out0 * old_taps].reshape(out0, old_taps)
+            new_w = np.zeros((out0, (3 + CMD_PLANES) * k0 * k0), dtype=np.float32)
+            new_w[:, :old_taps] = old_w
+            base = np.concatenate([new_w.ravel(), flat[out0 * old_taps:]])
+        else:
+            base = flat
+        base = np.concatenate([base[:-1].astype(np.float32),
+                               np.zeros(FC[-2], dtype=np.float32),
+                               np.array([base[-1], CRUISE_NORM], dtype=np.float32)])
     else:
         sys.exit(f"error: blob has {flat.size} floats, expected {n_full} / "
-                 f"{n_cmd1} / {n_cmd1 - cmd_taps} (layout mismatch?)")
-    return np.concatenate([base[:-1].astype(np.float32),
-                           np.zeros(FC[-2], dtype=np.float32),
-                           np.array([base[-1], CRUISE_NORM], dtype=np.float32)])
+                 f"{n_s6} / {n_cmd1} / {n_legacy} (layout mismatch?)")
+    # Zero-pad the speed-plane taps at the end of each filter's block.
+    taps6 = 6 * k0 * k0
+    taps7 = 7 * k0 * k0
+    w6 = base[: out0 * taps6].reshape(out0, taps6)
+    w7 = np.zeros((out0, taps7), dtype=np.float32)
+    w7[:, :taps6] = w6
+    return np.concatenate([w7.ravel(), base[out0 * taps6:]]).astype(np.float32)
 
 
 def load_flat(model: nn.Module, path: str) -> None:
@@ -297,7 +353,7 @@ def export_flat(model: nn.Module, path: str) -> None:
                 torch.from_numpy(flat[offset:offset + layer.bias.numel()]
                                  .reshape(layer.bias.shape).astype(np.float32)))
             offset += layer.bias.numel()
-    probe = torch.randn(8, IN_C + CMD_PLANES, IN_H, IN_W)
+    probe = torch.randn(8, IN_C + CMD_PLANES + 1, IN_H, IN_W)
     diff = float((model(probe) - fresh(probe)).abs().max())
     print(f"export self-check max|Δ| = {diff:.2e}")
     assert diff < 1e-5, diff
@@ -332,14 +388,19 @@ def main() -> None:
                          "closed-loop objective (e.g. straight-heavy val tail "
                          "rewards conservative outputs and hides curve authority "
                          "learned in later epochs).")
+    ap.add_argument("--speed-lookahead", type=int, default=0,
+                    help="relabel speeds as the min over the next N rows of the "
+                         "same camera stream (10 rows = 1 s); teaches decel "
+                         "anticipation - approach frames get the upcoming low "
+                         "speed as the target (0 = off, raw current speed)")
     args = ap.parse_args()
 
     rows = []
     for seg in [s for s in args.data.split(",") if s]:
-        rows.extend(load_rows(seg))
+        rows.extend(load_rows(seg, args.speed_lookahead))
     print(f"training corpus: {len(rows)} frames across {args.data}")
     if args.val_data:
-        val_rows = load_rows(args.val_data)
+        val_rows = load_rows(args.val_data, args.speed_lookahead)
         train_rows = rows
     else:
         n_val = int(len(rows) * args.val_frac)
@@ -362,9 +423,9 @@ def main() -> None:
                       dtype=np.float32)
     sp_fin = sp_all[np.isfinite(sp_all)]
     if sp_fin.size:
-        print(f"speeds: n={sp_fin.size}/{sp_all.size} mean={sp_fin.mean():.2f} "
+        print(f"speed targets: n={sp_fin.size}/{sp_all.size} mean={sp_fin.mean():.2f} "
               f"std={sp_fin.std():.2f} min={sp_fin.min():.2f} max={sp_fin.max():.2f} m/s "
-              f"(stopped <0.5 m/s: {(sp_fin < 0.5).sum()})")
+              f"(target <0.5 m/s: {(sp_fin < 0.5).sum()})")
     else:
         print("speeds: none labeled - the speed head keeps its warm-start cruise")
     n_cmd = sum(1 for r in rows + val_rows if r[2])
@@ -376,13 +437,24 @@ def main() -> None:
     cs_all = np.array([r[2] for r in train_rows], dtype=np.int64)
     vs_all = np.array([np.nan if r[3] is None else r[3] / SPEED_SCALE
                        for r in train_rows], dtype=np.float32)
-    frames, ys, cs, vs = (frames_all[::args.stride], ys_all[::args.stride],
-                          cs_all[::args.stride], vs_all[::args.stride])
+    # Ego-speed input plane: raw frame-time speed; cruise for unlabeled rows.
+    vi_all = np.array([speed_plane(r[4]) for r in train_rows], dtype=np.float32)
+    # Steering at standstill is wheel jitter, not signal - rows whose
+    # (lookahead-labeled) speed says "about to be stopped" keep their speed
+    # supervision but drop out of the steering loss.
+    sw_all = np.array([0.0 if (r[3] is not None and r[3] < 0.5) else 1.0
+                       for r in train_rows], dtype=np.float32)
+    frames, ys, cs, vs, vi, sw = (frames_all[::args.stride], ys_all[::args.stride],
+                                  cs_all[::args.stride], vs_all[::args.stride],
+                                  vi_all[::args.stride], sw_all[::args.stride])
     del frames_all
     val_frames = np.stack([load_rgb(r[0]) for r in val_rows])
     val_ys = np.array([r[1] for r in val_rows], dtype=np.float32)
     val_cs = np.array([r[2] for r in val_rows], dtype=np.int64)
     val_vs = np.array([np.nan if r[3] is None else r[3] / SPEED_SCALE
+                       for r in val_rows], dtype=np.float32)
+    val_vi = np.array([speed_plane(r[4]) for r in val_rows], dtype=np.float32)
+    val_sw = np.array([0.0 if (r[3] is not None and r[3] < 0.5) else 1.0
                        for r in val_rows], dtype=np.float32)
     split = len(frames)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -403,17 +475,21 @@ def main() -> None:
         with torch.no_grad():
             for start in range(0, len(val_frames), args.batch):
                 batch = np.stack([to_yuv(f) for f in val_frames[start:start + args.batch]])
-                xb = torch.from_numpy(
-                    with_cmd_planes(batch, val_cs[start:start + args.batch])).to(device)
+                xb = torch.from_numpy(with_state_planes(
+                    batch, val_cs[start:start + args.batch],
+                    val_vi[start:start + args.batch])).to(device)
                 preds.append(model(xb).cpu())
         p = torch.cat(preds).numpy()  # (N, 2): steer, speed/SPEED_SCALE
-        corr = float(np.corrcoef(p[:, 0], val_ys)[0, 1]) if len(p) > 2 else 0.0
-        steer_mae = float(np.abs(p[:, 0] - val_ys).mean())
+        drivable = val_sw > 0.5
+        corr = (float(np.corrcoef(p[drivable, 0], val_ys[drivable])[0, 1])
+                if drivable.sum() > 2 else 0.0)
+        steer_mae = float(np.abs(p[drivable, 0] - val_ys[drivable]).mean()) if drivable.any() else 0.0
         mask = np.isfinite(val_vs)
         speed_mae = (float(np.abs(p[:, 1][mask] - val_vs[mask]).mean()) * SPEED_SCALE
                      if mask.any() else float("nan"))
         print(f"    [val] steer mae={steer_mae:.4f} corr={corr:+.3f} "
-              f"pred_std={p[:, 0].std():.3f} y_std={val_ys.std():.3f} | speed "
+              f"pred_std={p[drivable, 0].std():.3f} y_std={val_ys[drivable].std():.3f} "
+              f"(n={int(drivable.sum())}/{len(p)}) | speed "
               f"mae={speed_mae:.2f} m/s (n={int(mask.sum())})")
         return steer_mae, speed_mae
 
@@ -423,20 +499,24 @@ def main() -> None:
         losses = []
         for start in range(0, len(order), args.batch):
             idx = order[start:start + args.batch]
-            batch, targets, cmds, targets_v = [], [], [], []
+            batch, targets, cmds, targets_v, targets_sw, vi_batch = [], [], [], [], [], []
             for i in idx:
                 img, sign = augment(frames[i], aug_rng)
                 batch.append(to_yuv(img))
                 targets.append(ys[i] * sign)
                 targets_v.append(vs[i])  # nan where unlabeled; masked below
+                targets_sw.append(sw[i])
+                vi_batch.append(vi[i])
                 cmd = cs[i]
                 if sign < 0 and cmd in (1, 2):
                     cmd = 3 - cmd  # a flipped turn scene demonstrates the opposite turn
                 cmds.append(cmd)
-            xb = torch.from_numpy(
-                with_cmd_planes(np.stack(batch), np.array(cmds, dtype=np.int64))).to(device)
+            xb = torch.from_numpy(with_state_planes(
+                np.stack(batch), np.array(cmds, dtype=np.int64),
+                np.array(vi_batch, dtype=np.float32))).to(device)
             yb = torch.from_numpy(np.array(targets, dtype=np.float32)).to(device)
             vb = torch.from_numpy(np.array(targets_v, dtype=np.float32)).to(device)
+            sb = torch.from_numpy(np.array(targets_sw, dtype=np.float32)).to(device)
             pred = model(xb)
             # NaN-safe masking: nan_to_num BEFORE the square, because
             # torch.where's forward can hide a nan input but its backward
@@ -445,7 +525,8 @@ def main() -> None:
             speed_err = torch.where(finite,
                                     (pred[:, 1] - torch.nan_to_num(vb)).pow(2),
                                     torch.zeros_like(vb))
-            loss = (pred[:, 0] - yb).pow(2).mean() + speed_err.mean()
+            steer_err = (pred[:, 0] - yb).pow(2) * sb
+            loss = steer_err.sum() / sb.sum().clamp(min=1.0) + speed_err.mean()
             opt.zero_grad()
             loss.backward()
             opt.step()

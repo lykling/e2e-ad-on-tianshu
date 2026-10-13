@@ -26,9 +26,10 @@ import argparse
 import random
 import struct
 
-# First conv input = 3 YUV planes + 3 one-hot command planes; the last FC
-# is 2-wide (steer rad, speed/SPEED_SCALE). Mirrors src/pilotnet.h.
-CONV = [(6, 24, 5, 2), (24, 36, 5, 2), (36, 48, 5, 2), (48, 64, 3, 1), (64, 64, 3, 1)]
+# First conv input = 3 YUV planes + 3 one-hot command planes + 1 ego-speed
+# plane; the last FC is 2-wide (steer rad, speed/SPEED_SCALE). Mirrors
+# src/pilotnet.h.
+CONV = [(7, 24, 5, 2), (24, 36, 5, 2), (36, 48, 5, 2), (48, 64, 3, 1), (64, 64, 3, 1)]
 FC = [100, 50, 10, 2]
 FLAT = 1 * 18 * 64
 

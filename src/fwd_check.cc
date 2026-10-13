@@ -40,8 +40,9 @@ void dump(const std::string& dir, const char* name, const std::vector<float>& da
 int main(int argc, char** argv) {
   if (argc < 3) {
     static_cast<void>(std::fprintf(stderr,
-                                    "usage: fwd_check <weights.bin> <tensor.f32> [dumpdir] [cmd]\n"
+                                    "usage: fwd_check <weights.bin> <tensor.f32> [dumpdir] [cmd] [v m/s]\n"
                                     "       cmd: 0 straight / 1 left / 2 right (default 0)\n"
+                                    "       v: ego speed input for the speed plane (default 0)\n"
                                     "       prints: <steer rad> <v_des m/s>\n"));
     return 2;
   }
@@ -62,9 +63,16 @@ int main(int argc, char** argv) {
   }
   static_cast<void>(std::fclose(f));
   // Optional command (0 straight / 1 left / 2 right) selects the one-hot
-  // planes appended by the forward pass.
+  // planes appended by the forward pass; the optional v argument [m/s]
+  // drives the speed plane through the same byte quantization the
+  // bridge uses (v * kSpeedQuant).
   if (argc >= 5) {
     t.cmd = static_cast<std::uint8_t>(std::atoi(argv[4]));
+  }
+  if (argc >= 6) {
+    const float v_in = std::atof(argv[5]);
+    const int quant = static_cast<int>(v_in * e2e::kSpeedQuant + 0.5F);
+    t.v = static_cast<std::uint8_t>(quant < 0 ? 0 : (quant > 255 ? 255 : quant));
   }
   const e2e::DriveOut out = net.forward(t);
   static_cast<void>(std::printf("%.6f %.6f\n", static_cast<double>(out.steer),

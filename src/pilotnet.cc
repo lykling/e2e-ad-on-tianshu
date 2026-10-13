@@ -30,9 +30,9 @@ using StageSink = std::function<void(const char*, const std::vector<float>&)>;
 float elu(float v) { return v > 0.0F ? v : std::expm1(v); }
 
 DriveOut forward_staged(const DriveTensor& in, const std::vector<float>& w, const StageSink& sink) {
-  // Input assembly: 3 YUV planes + 3 one-hot command planes. Legacy
-  // 3-channel blobs carry zeroed command weights, so the planes are
-  // inert there and the pass degrades to the pure-image net.
+  // Input assembly: 3 YUV planes + 3 one-hot command planes + 1 ego-speed
+  // plane. Blobs from older layouts carry zeroed taps for the added
+  // planes, so those planes are inert there.
   constexpr std::size_t plane = static_cast<std::size_t>(kInH) * kInW;
   std::vector<float> cur;
   cur.reserve(kFrameElems * 2);
@@ -41,6 +41,8 @@ DriveOut forward_staged(const DriveTensor& in, const std::vector<float>& w, cons
     const float v = (in.cmd <= 2 && static_cast<int>(in.cmd) == c) ? 1.0F : 0.0F;
     cur.insert(cur.end(), plane, v);
   }
+  cur.insert(cur.end(), plane,
+             static_cast<float>(in.v) / 255.0F);  // byte/255 == v/SPEED_SCALE
   int h = kInH;
   int wdim = kInW;
   std::size_t off = 0;
@@ -136,15 +138,21 @@ std::size_t PilotNet::param_count() {
   return total;
 }
 
-std::size_t PilotNet::cmd_param_count() {
+std::size_t PilotNet::sixch_param_count() {
+  return param_count() - static_cast<std::size_t>(kConvSpec[0].out_c) *
+                             static_cast<std::size_t>(kConvSpec[0].k) * kConvSpec[0].k;
+}
+
+std::size_t PilotNet::cmd1_param_count() {
   // 1-wide head: one fewer output row (10 weights) and one fewer bias.
-  return param_count() - (static_cast<std::size_t>(kFcSpec[sizeof(kFcSpec) / sizeof(kFcSpec[0]) - 2]) + 1);
+  return sixch_param_count() -
+         (static_cast<std::size_t>(kFcSpec[sizeof(kFcSpec) / sizeof(kFcSpec[0]) - 2]) + 1);
 }
 
 std::size_t PilotNet::legacy_param_count() {
   const std::size_t cmd_taps = static_cast<std::size_t>(kConvSpec[0].out_c) * 3 *
                                static_cast<std::size_t>(kConvSpec[0].k) * kConvSpec[0].k;
-  return cmd_param_count() - cmd_taps;
+  return cmd1_param_count() - cmd_taps;
 }
 
 bool PilotNet::load(const std::string& path) {
@@ -154,15 +162,18 @@ bool PilotNet::load(const std::string& path) {
   }
   const std::streamsize bytes = file.tellg();
   const std::size_t want = param_count() * sizeof(float);
-  const std::size_t cmd1 = cmd_param_count() * sizeof(float);
+  const std::size_t sixch = sixch_param_count() * sizeof(float);
+  const std::size_t cmd1 = cmd1_param_count() * sizeof(float);
   const std::size_t legacy = legacy_param_count() * sizeof(float);
   if (bytes < 0 || (static_cast<std::size_t>(bytes) != want &&
+                    static_cast<std::size_t>(bytes) != sixch &&
                     static_cast<std::size_t>(bytes) != cmd1 &&
                     static_cast<std::size_t>(bytes) != legacy)) {
     static_cast<void>(std::fprintf(stderr,
                                     "pilotnet: '%s' is %zd bytes, expected %zu "
-                                    "(or cmd1 %zu / legacy %zu; layout mismatch?)\n",
-                                    path.c_str(), static_cast<long>(bytes), want, cmd1, legacy));
+                                    "(or %zu / %zu / %zu; layout mismatch?)\n",
+                                    path.c_str(), static_cast<long>(bytes), want,
+                                    sixch, cmd1, legacy));
     return false;
   }
   file.seekg(0, std::ios::beg);
@@ -173,42 +184,62 @@ bool PilotNet::load(const std::string& path) {
     ready_ = static_cast<bool>(file);
     return ready_;
   }
-  // Older layouts expand to the current one in two prefix-compatible
-  // steps: (1) a legacy 3-channel blob zero-pads conv1's command taps
-  // per filter; (2) a 1-wide head appends 10 zero speed weights plus a
-  // cruise bias, so steer-only blobs keep driving at kCruiseNorm speed.
+  // Older layouts expand to the current one in prefix-compatible steps:
+  // (1) a legacy 3-channel blob zero-pads conv1's command and speed
+  // taps per filter; (2) a 1-wide head appends 10 zero speed weights
+  // plus a cruise bias (before the steer bias) so steer-only blobs keep
+  // driving at kCruiseNorm speed; (3) a 6-channel blob zero-pads
+  // conv1's speed-plane taps per filter. Every step leaves the steer
+  // path bit-identical.
   std::vector<float> old(static_cast<std::size_t>(bytes) / sizeof(float));
   file.read(reinterpret_cast<char*>(old.data()), bytes);  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
   if (!file) {
     return false;
   }
-  if (static_cast<std::size_t>(bytes) == legacy) {
-    std::vector<float> cmd_blob(cmd_param_count());
+  std::vector<float> cur = std::move(old);
+  const std::size_t n6 = sixch_param_count();
+  const std::size_t n1 = cmd1_param_count();
+  if (cur.size() == legacy_param_count()) {
     constexpr int out0 = 24;   // kConvSpec[0].out_c
     constexpr int k0 = 5;      // kConvSpec[0].k
-    constexpr std::size_t old_taps = 3 * static_cast<std::size_t>(k0) * k0;
-    constexpr std::size_t new_taps = 6 * static_cast<std::size_t>(k0) * k0;
-    std::size_t copied = 0;
+    constexpr std::size_t taps3 = 3 * static_cast<std::size_t>(k0) * k0;
+    constexpr std::size_t taps6 = 6 * static_cast<std::size_t>(k0) * k0;
+    std::vector<float> six(cur.size() + out0 * (taps6 - taps3), 0.0F);
     for (int oc = 0; oc < out0; ++oc) {
-      std::copy_n(old.begin() + static_cast<std::ptrdiff_t>(copied), old_taps,
-                  cmd_blob.begin() + static_cast<std::ptrdiff_t>(
-                                         static_cast<std::size_t>(oc) * new_taps));
-      copied += old_taps;
+      std::copy_n(cur.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(oc) * taps3),
+                  taps3,
+                  six.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(oc) * taps6));
     }
-    std::copy_n(old.begin() + static_cast<std::ptrdiff_t>(copied),
-                old.size() - copied,
-                cmd_blob.begin() + static_cast<std::ptrdiff_t>(out0 * new_taps));
-    old = std::move(cmd_blob);
+    std::copy_n(cur.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(out0) * taps3),
+                cur.size() - static_cast<std::size_t>(out0) * taps3,
+                six.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(out0) * taps6));
+    cur = std::move(six);
   }
-  w_.assign(param_count(), 0.0F);
-  // The cmd1 blob shares everything up to the steer weight row; its tail
-  // bias must jump over the newly inserted (zeroed) speed row to keep
-  // the steer path bit-identical, with the cruise bias landing last.
-  const std::size_t n1 = cmd_param_count();
-  constexpr std::size_t speed_row = 10;  // kFcSpec last-but-one width
-  std::copy(old.begin(), old.end() - 1, w_.begin());
-  w_[n1 - 1 + speed_row] = old.back();
-  w_.back() = kCruiseNorm;
+  if (cur.size() == n1) {
+    std::vector<float> head(cur.size() + 11, 0.0F);
+    std::copy(cur.begin(), cur.end() - 1, head.begin());
+    constexpr std::size_t speed_row = 10;  // kFcSpec last-but-one width
+    head[n1 - 1 + speed_row] = cur.back();
+    head.back() = kCruiseNorm;
+    cur = std::move(head);
+  }
+  if (cur.size() == n6) {
+    constexpr int out0 = 24;   // kConvSpec[0].out_c
+    constexpr int k0 = 5;      // kConvSpec[0].k
+    constexpr std::size_t taps6 = 6 * static_cast<std::size_t>(k0) * k0;
+    constexpr std::size_t taps7 = 7 * static_cast<std::size_t>(k0) * k0;
+    std::vector<float> seven(cur.size() + out0 * (taps7 - taps6), 0.0F);
+    for (int oc = 0; oc < out0; ++oc) {
+      std::copy_n(cur.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(oc) * taps6),
+                  taps6,
+                  seven.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(oc) * taps7));
+    }
+    std::copy_n(cur.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(out0) * taps6),
+                cur.size() - static_cast<std::size_t>(out0) * taps6,
+                seven.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(out0) * taps7));
+    cur = std::move(seven);
+  }
+  w_ = std::move(cur);
   ready_ = true;
   return true;
 }
