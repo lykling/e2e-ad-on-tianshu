@@ -28,7 +28,7 @@ import carla
 
 
 def main() -> None:
-    out = sys.argv[1] if len(sys.argv) > 1 else "/tmp/opencode/carla_frame.png"
+    out = sys.argv[1] if len(sys.argv) > 1 else "carla_frame.png"
     client = carla.Client("localhost", 2000)
     client.set_timeout(15.0)
     world = client.get_world()

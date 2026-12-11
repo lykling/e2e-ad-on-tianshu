@@ -3,6 +3,7 @@ build/
 .venv*/
 compile_commands.json
 weights/*.bin
+weights/*.probe_tensor.f32
 data/*
 !data/README.md
 __pycache__/
