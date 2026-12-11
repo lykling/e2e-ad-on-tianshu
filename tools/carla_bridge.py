@@ -83,9 +83,10 @@ def main() -> None:
                          "dominate v=0 scenes), so the rule shell guarantees "
                          "forward progress")
     ap.add_argument("--creep-speed", type=float, default=0.8,
-                    help="crawl speed [m/s] toward the stop line while held "
-                         "but still >8 m from the light (stop where the line "
-                         "is, not where the trigger zone caught the car)")
+                    help="crawl speed [m/s] toward the true stop line while held "
+                         "but still >3 m from it (the light's stop waypoints; "
+                         "stop at the line, not where the trigger zone caught "
+                         "the car)")
     ap.add_argument("--thr-kp", type=float, default=0.2,
                     help="throttle gain per m/s of (v_des - v)")
     ap.add_argument("--brake-kp", type=float, default=0.25,
@@ -122,6 +123,12 @@ def main() -> None:
                          "the plan; entries l/r/s map to left/right/straight. "
                          "The command activates while a junction sits within "
                          "~20 m ahead (matching the trainer's labeling window)")
+    ap.add_argument("--tick-log", default="",
+                    help="per-tick CSV (tick,speed,v_eff,held,off,j,cmd,x,y,"
+                         "stop_line_dist) for full-resolution analysis; the "
+                         "console line samples every --log-every ticks and "
+                         "junction interiors are excluded from its lane "
+                         "judgment - only this file sees everything")
     args = ap.parse_args()
 
     client = carla.Client(args.host, args.port)
@@ -143,6 +150,11 @@ def main() -> None:
     conn, _ = srv.accept()
     conn.settimeout(2.0)
     print("bridge: flow connected")
+    tick_log = None
+    if args.tick_log:
+        tick_log = open(args.tick_log, "w", buffering=1)
+        tick_log.write("tick,speed_kmh,v_eff,held,off,j,cmd,x,y,stop_line_m\n")
+        print(f"bridge: per-tick log -> {args.tick_log}")
 
     bps = world.get_blueprint_library()
     vehicle = None
@@ -319,15 +331,26 @@ def main() -> None:
                     cmd = max(steer - rate_norm, min(steer + rate_norm, cmd))
                 steer = cmd
             v_des_list.append(v_des)
+            # Full-resolution lane state, every tick: the console line
+            # samples every --log-every ticks and its lane judgment skips
+            # junction interiors - only the tick log sees everything.
+            loc3 = vehicle.get_transform().location
+            wp_tick = carla_map.get_waypoint(loc3)
+            ctr = wp_tick.transform
+            right_v = ctr.get_right_vector()
+            off = ((loc3.x - ctr.location.x) * right_v.x
+                   + (loc3.y - ctr.location.y) * right_v.y)
             # Rule shell on longitudinal legality: a red/yellow light ahead
             # of a not-yet-committed car forces a stop; once inside the
             # junction box the car commits and drives through (braking
             # mid-junction blocks the box and eats the remaining phase).
-            # A held car far from the stop line creeps up to it instead
-            # of stopping wherever the trigger zone caught it (the
-            # is_at_traffic_light trigger starts well before the line).
+            # A held car creeps up to the TRUE stop line (the light's stop
+            # waypoints - the pole itself sits past the line) and stops
+            # within ~3 m of it, instead of stopping wherever the trigger
+            # zone caught it.
             held = False
             creep = False
+            sl_dist = ""
             if v_ms < 4.0 and not wp_now.is_junction:
                 try:
                     light = vehicle.get_traffic_light()
@@ -339,8 +362,11 @@ def main() -> None:
                                   else 4.0)
                         if v_ms < strict:
                             held = True
-                            creep = (vehicle.get_location()
-                                     .distance(light.get_location()) > 8.0)
+                            sl = min((loc3.distance(w.transform.location)
+                                      for w in light.get_stop_waypoints()),
+                                     default=99.0)
+                            sl_dist = f"{sl:.1f}"
+                            creep = sl > 3.0
                 except RuntimeError:
                     pass
             if held:
@@ -356,6 +382,11 @@ def main() -> None:
             vehicle.apply_control(carla.VehicleControl(throttle=throttle_cmd,
                                                        brake=brake_cmd, steer=steer))
             speeds.append(3.6 * v_ms)
+            if tick_log is not None:
+                tick_log.write(
+                    f"{ticks},{3.6 * v_ms:.2f},{v_eff:.2f},{int(held)},"
+                    f"{off:+.2f},{int(wp_tick.is_junction)},{nav_cmd},"
+                    f"{loc3.x:.2f},{loc3.y:.2f},{sl_dist}\n")
             # Chase the ego with the spectator so a windowed server shows
             # the loop without manual camera flying.
             tr = vehicle.get_transform()
@@ -365,19 +396,13 @@ def main() -> None:
                                z=tr.location.z + 4),
                 carla.Rotation(pitch=-15.0, yaw=tr.rotation.yaw)))
             if ticks % args.log_every == 0:
-                tr = vehicle.get_transform().location
-                wp = carla_map.get_waypoint(tr)
-                ctr = wp.transform
-                right = ctr.get_right_vector()
-                # Signed lateral offset from the lane centerline (+ = right)
-                off = ((tr.x - ctr.location.x) * right.x
-                       + (tr.y - ctr.location.y) * right.y)
                 print(f"bridge: tick={ticks} speed={speeds[-1]:5.1f} km/h "
                       f"v_des={v_des:4.1f}/{v_eff:4.1f}{'*' if held else ' '} "
                       f"thr={throttle_cmd:.2f} brk={brake_cmd:.2f} "
                       f"steer={steer:+.3f} raw={steer_raw:+.3f} cmd={nav_cmd} "
-                      f"pos=({tr.x:6.1f},{tr.y:6.1f}) off={off:+.2f} "
-                      f"j={int(wp.is_junction)} timeouts={timeouts}")
+                      f"pos=({loc3.x:6.1f},{loc3.y:6.1f}) off={off:+.2f} "
+                      f"j={int(wp_tick.is_junction)} timeouts={timeouts}"
+                      + (f" sl={sl_dist}" if sl_dist else ""))
         print("bridge: duration reached - destroying actors (the car disappearing"
               " is this teardown, not a crash)")
     finally:
@@ -393,6 +418,8 @@ def main() -> None:
         world.apply_settings(settings)
         conn.close()
         srv.close()
+        if tick_log is not None:
+            tick_log.close()
 
     avg = sum(speeds) / len(speeds) if speeds else 0.0
     if v_des_list:
